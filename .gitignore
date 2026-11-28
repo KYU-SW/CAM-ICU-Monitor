@@ -1,7 +1,33 @@
+# Database
 *.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Patient and MIMIC data
+data/
+Full/
+full/
+hosp/
+icu/
+mimic_demo/*.csv
+*.csv.gz
+*.parquet
+
+# API keys and credentials
 .env
 .env.*
 !.env.example
+secrets.json
+credentials.json
+*.key
+*.pem
+
+# Python cache
 __pycache__/
-.pytest_cache/
 *.pyc
+.pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
