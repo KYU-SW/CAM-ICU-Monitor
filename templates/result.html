@@ -1,31 +1,68 @@
-{% extends 'base.html' %}{% block content %}
-<a class="back" href="{{ url_for('patient_detail', patient_id=row.patient_id) }}">← 평가 기록</a>
-<section class="result-card">
-  <p>{{ row.patient_name }} · {{ row.room_number }}</p>
-  <h1 class="result {{ row.cam_result|lower }}">{{ row.cam_result }}</h1>
-  {% if row.cam_result == 'UNASSESSABLE' %}
-  <p class="unassessable-msg">RASS {{ row.rass_score }}로 인해 CAM-ICU 평가가 불가능합니다.</p>
-  {% else %}
-  <p>RASS {{ '%+d'|format(row.rass_score) }} · 서버 공식으로 계산됨</p>
-  <div class="feature-row">
-    <span>F1 {{ '있음' if row.feature1 else '없음' }}</span>
-    <span>F2 {{ '있음' if row.feature2 else '없음' }}</span>
-    <span>F3 {{ '있음' if row.feature3 else '없음' }}</span>
-    <span>F4 {{ '있음' if row.feature4 else '없음' }}</span>
+{% extends "base.html" %}
+{% from "_macros.html" import cam %}
+{% block title %}평가 결과{% endblock %}
+{% macro fx(v, extra='') -%}
+{%- if v is none -%}<span style="color:var(--muted)">-</span>{%- elif v -%}<span class="badge b-POSITIVE">양성</span>{%- else -%}<span class="badge b-NEGATIVE">음성</span>{%- endif %} {{ extra }}
+{%- endmacro %}
+{% block content %}
+<div class="row">
+  <div><h1>평가 결과</h1><p class="sub">{{ p.name }} · {{ p.room }} · {{ p.code }}{% if p.source == 'mimic_demo' %} · <span class="badge b-SCORED">MIMIC-IV Demo 실제 기록</span>{% endif %}</p></div>
+  <span class="spacer"></span>
+  <a class="btn ghost" href="{{ url_for('patient_detail', pid=p.id) }}">환자 상세</a>
+  {% if me.role == 'nurse' %}<a class="btn" href="{{ url_for('dashboard') }}">대시보드</a>{% endif %}
+</div>
+
+<div class="grid g2">
+  <div class="panel" style="text-align:center">
+    <div class="l" style="color:var(--muted)">CAM-ICU 최종 판정</div>
+    <div class="big" style="margin:6px 0">{{ cam(a.cam_result) }}</div>
+    <div style="color:var(--muted);font-size:13px">{% if a.cam_result == 'UNASSESSABLE' %}RASS {{ a.final_rass }} — 진정 수준 변화 시 재평가{% elif a.cam_result == 'POSITIVE' %}4시간 이내 재평가 권장(시연 기준){% else %}8시간 후 재평가(시연 기준){% endif %}</div>
   </div>
-  {% endif %}
-  <dl>
-    <dt>평가자</dt><dd>{{ row.nurse_name }}</dd>
-    <dt>평가 시각</dt><dd>{{ row.assessed_at }}</dd>
-    <dt>표준 절차 관찰</dt><dd>{{ row.observation }}</dd>
-    <dt>관찰 서술</dt><dd>{{ row.narrative or '—' }}</dd>
-    <dt>AI 해석</dt>
-    <dd>{% if row.ai_status == 'SCORED' %}제안 RASS {{ '%+d'|format(row.ai_rass) }}
-          · {{ '간호사 확정과 일치' if row.ai_rass == row.rass_score else '간호사가 다르게 확정' }}
-        {% elif row.ai_status == 'NOT_RUN' %}사용 안 함
-        {% else %}{{ {'ABSTAIN':'판단 보류','UNAVAILABLE':'사용 불가','ERROR':'오류'}.get(row.ai_status, row.ai_status) }}{% endif %}
-        {% if row.ai_reason %}<br><small>{{ row.ai_reason }}</small>{% endif %}
-        {% if row.ai_evidence %}<br><small>근거 인용: “{{ row.ai_evidence }}”</small>{% endif %}</dd>
+  <div class="panel" style="text-align:center">
+    <div class="l" style="color:var(--muted)">간호사 확정 RASS</div>
+    <div class="big" style="margin:6px 0">{{ a.final_rass|signed }}</div>
+    <div style="font-size:13px">{{ RASS_LABELS[a.final_rass] }}</div>
+  </div>
+</div>
+
+<div class="grid g2">
+  <div class="panel">
+    <h2>CAM-ICU 특징</h2>
+    <dl class="kv">
+      <dt>F1 급성 변화/변동</dt><dd>{{ fx(none if a.f1 is none else a.f1) }}</dd>
+      <dt>F2 주의력 장애</dt><dd>{{ fx(none if a.f2 is none else a.f2, '(오류 %s/10)'|format(a.f2_errors) if a.f2_errors is not none else '') }}</dd>
+      <dt>F3 의식 수준 변화</dt><dd>{{ fx(none if a.f3 is none else a.f3, '· 자동 계산 (RASS ≠ 0)') }}</dd>
+      <dt>F4 비체계적 사고</dt><dd>{{ fx(none if a.f4 is none else a.f4, '(오류 %s/5)'|format(a.f4_errors) if a.f4_errors is not none else '') }}</dd>
+      <dt>판정 공식</dt><dd class="mono">F1 AND F2 AND (F3 OR F4)</dd>
+    </dl>
+  </div>
+  <div class="panel">
+    <h2>평가 정보</h2>
+    <dl class="kv">
+      <dt>평가자</dt><dd>{{ a.nurse_name or '-' }}</dd>
+      <dt>평가 시각</dt><dd>{{ a.assessed_at|kst }}</dd>
+      <dt>무자극 관찰</dt><dd>{{ proc_labels.observe.get(a.proc_observe, '-') }}</dd>
+      {% if a.proc_voice %}<dt>음성 자극</dt><dd>{{ proc_labels.voice.get(a.proc_voice) }}</dd>{% endif %}
+      {% if a.proc_physical %}<dt>신체 자극</dt><dd>{{ proc_labels.physical.get(a.proc_physical) }}</dd>{% endif %}
+      <dt>표준 절차 RASS</dt><dd>{{ a.procedure_rass|signed }}{% if a.procedure_rass is not none and a.procedure_rass != a.final_rass %} <span class="badge b-ABSTAIN">간호사 수정</span>{% endif %}</dd>
+      <dt>메모</dt><dd>{{ a.memo or '-' }}</dd>
+    </dl>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>관찰 서술 · AI 참고</h2>
+  <p style="white-space:pre-wrap;background:#fafbfc;border:1px solid var(--line);border-radius:8px;padding:10px">{{ a.narrative or '(입력 없음)' }}</p>
+  <dl class="kv">
+    <dt>AI 상태</dt><dd><span class="badge b-{{ a.ai_status }}">{{ a.ai_status }}</span>{% if a.is_synthetic %} <span style="font-size:12px;color:var(--muted)">가상 생성 기록</span>{% endif %}</dd>
+    {% if a.ai_status == 'SCORED' %}
+    <dt>AI 참고 RASS</dt><dd>{{ a.ai_rass|signed }} · {{ RASS_LABELS[a.ai_rass] }}</dd>
+    <dt>최종 RASS 와 일치</dt><dd>{% if a.ai_rass == a.final_rass %}<span class="badge b-NEGATIVE">일치</span>{% else %}<span class="badge b-POSITIVE">불일치 ({{ (a.final_rass - a.ai_rass)|signed }})</span>{% endif %}</dd>
+    <dt>해당 기준</dt><dd>{{ a.ai_criterion }}</dd>
+    <dt>근거 인용</dt><dd>{% for q in quotes %}<div class="quote">“{{ q }}”</div>{% endfor %}</dd>
+    {% endif %}
+    {% if a.ai_reason %}<dt>AI 설명</dt><dd>{{ a.ai_reason }}</dd>{% endif %}
+    {% if a.ai_provider %}<dt>모델</dt><dd class="mono">{{ a.ai_provider }} · {{ a.ai_model }}</dd>{% endif %}
   </dl>
-</section>
+</div>
 {% endblock %}

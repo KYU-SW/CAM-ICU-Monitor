@@ -1,95 +1,61 @@
-{% extends 'base.html' %}
+{% extends "base.html" %}
 {% block title %}통계{% endblock %}
+{% block head %}<script src="{{ chart_js_url() }}"></script>{% endblock %}
 {% block content %}
-<h1>{{ scope }} 통계</h1>
-{% if not is_admin %}<p class="muted">소속 병동 집계만 표시합니다. 환자 이름은 담당 환자만 보입니다.</p>{% endif %}
-
-<!-- 요약 카드 -->
-<div class="stats">
-  <div><b>{{ total_p | int }}</b><span>총 환자</span></div>
-  <div><b>{{ total_a | int }}</b><span>총 평가 건수</span></div>
-  <div><b>{{ pos_rate }}%</b><span>섬망 양성률</span></div>
-  <div><b>{{ recent_7 }}</b><span>최근 7일 평가</span></div>
+<div class="row">
+  <div><h1>통계</h1>
+  <p class="sub">{% if src == 'mimic_demo' %}<span class="badge b-SCORED">MIMIC-IV Demo v2.2 실제 기록</span> {% elif src == 'synthetic' %}<span class="badge b-NONE">MIMIC 기준 가상 데이터</span> {% endif %}{% if me.role == 'admin' %}{{ '전체 병동' if scope_all else (ward|ward) }}{% else %}소속 병동({{ me.ward|ward }})만 조회됩니다{% endif %}</p></div>
+  <span class="spacer"></span>
+  <div>
+  {% if me.role == 'admin' %}
+  <div class="tabs"><a href="{{ url_for('stats', src=src) }}" class="{{ 'on' if scope_all }}">전체 병동</a>{% for k, v in WARDS.items() %}<a href="{{ url_for('stats', ward=k, src=src) }}" class="{{ 'on' if ward == k }}">{{ v }}</a>{% endfor %}</div>
+  {% endif %}
+  <div class="tabs"><span style="font-size:13px;color:var(--muted);align-self:center">데이터</span>
+    <a href="{{ url_for('stats', ward=ward if not scope_all else None) }}" class="{{ 'on' if not src }}">전체</a>
+    {% for k, v in SOURCES.items() %}<a href="{{ url_for('stats', ward=ward if not scope_all else None, src=k) }}" class="{{ 'on' if src == k }}">{{ v }}</a>{% endfor %}
+  </div>
+  </div>
 </div>
-
-<!-- 차트 2×2 -->
-<div class="chart-grid">
-  <section class="card"><h2>CAM-ICU 결과 분포</h2><div class="chart-wrap"><canvas id="c-cam"></canvas></div></section>
-  <section class="card"><h2>RASS 점수 분포</h2><div class="chart-wrap"><canvas id="c-rass"></canvas></div></section>
-  <section class="card chart-wide"><h2>주별 섬망 발생 추이 (최근 12주)</h2><div class="chart-wrap-wide"><canvas id="c-weekly"></canvas></div></section>
-  <section class="card"><h2>병동별 현황</h2><div class="chart-wrap"><canvas id="c-ward"></canvas></div></section>
+<div class="grid g4" style="margin-bottom:18px">
+  <div class="kpi"><div class="v">{{ '{:,}'.format(summary.patients) }}</div><div class="l">전체 환자 수</div></div>
+  <div class="kpi"><div class="v">{{ '{:,}'.format(summary.assess) }}</div><div class="l">전체 평가 건수</div></div>
+  <div class="kpi"><div class="v" style="color:var(--pos)">{{ summary.pos_rate }}%</div><div class="l">CAM-ICU 양성률 <span title="평가 불가 제외: 양성 / (양성+음성)">ⓘ</span> · 전체 대비 {{ summary.pos_rate_all }}%</div></div>
+  <div class="kpi"><div class="v">{{ '{:,}'.format(summary.last7) }}</div><div class="l">최근 7일 평가 건수</div></div>
 </div>
-
-<!-- 병동별 테이블 -->
-<section class="card" style="margin-top:18px">
+<div class="grid g2">
+  <div class="panel"><h2>CAM-ICU 결과 분포</h2><canvas id="c1"></canvas></div>
+  <div class="panel"><h2>RASS 점수 분포</h2><canvas id="c2"></canvas></div>
+  <div class="panel"><h2>최근 12주 섬망(양성) 발생 추이</h2><canvas id="c3"></canvas></div>
+  <div class="panel"><h2>병동별 환자 및 평가 건수</h2><canvas id="c4"></canvas></div>
+</div>
+<div class="panel">
   <h2>병동별 상세</h2>
   <table>
-    <thead><tr><th>병동</th><th>환자 수</th><th>평가 건수</th><th>POSITIVE</th><th>양성률</th></tr></thead>
-    <tbody>
-      {% for w in ward_stats %}
-      <tr>
-        <td>{{ w.name }}</td>
-        <td>{{ w.patients }}</td>
-        <td>{{ w.assessments }}</td>
-        <td><span class="badge positive">{{ w.positive or 0 }}</span></td>
-        <td>{{ '%.1f'|format((w.positive or 0)/w.assessments*100) if w.assessments else '—' }}%</td>
-      </tr>
-      {% endfor %}
-    </tbody>
+    <thead><tr><th>병동</th><th>환자(입원 중)</th><th>평가</th><th>양성</th><th>음성</th><th>평가 불가</th><th>양성률</th></tr></thead>
+    <tbody>{% for w in ward_rows %}<tr><td>{{ w.ward|ward }}</td><td>{{ '{:,}'.format(w.patients) }} ({{ w.admitted }})</td><td>{{ '{:,}'.format(w.assess) }}</td><td>{{ w.pos }}</td><td>{{ w.neg }}</td><td>{{ w.una }}</td><td>{{ w.rate }}%</td></tr>{% endfor %}</tbody>
   </table>
-</section>
-
-<!-- POSITIVE 상위 환자 -->
-{% if top_pos %}
-<section class="card" style="margin-top:18px">
-  <h2>POSITIVE 상위 환자 (Top 10){% if not is_admin %} · 내 담당{% endif %}</h2>
+</div>
+<div class="panel">
+  <h2>CAM-ICU 양성 횟수 Top 10</h2>
   <table>
-    <thead><tr><th>이름</th><th>병실</th><th>POSITIVE 횟수</th></tr></thead>
-    <tbody>
-      {% for p in top_pos %}
-      <tr><td>{{ p.name }}</td><td>{{ p.room_number }}</td><td><span class="badge positive">{{ p.cnt }}회</span></td></tr>
-      {% endfor %}
-    </tbody>
+    <thead><tr><th>#</th><th>환자</th><th>병동</th><th>병실</th><th>양성 횟수</th></tr></thead>
+    <tbody>{% for t in top %}<tr><td>{{ loop.index }}</td><td>{% if t.visible %}<a href="{{ url_for('patient_detail', pid=t.id) }}">{{ t.display }}</a>{% else %}{{ t.display }} <span style="font-size:12px;color:var(--muted)">(비담당)</span>{% endif %}</td><td>{{ t.ward|ward }}</td><td>{{ t.room if t.visible else '-' }}</td><td>{{ t.n }}</td></tr>{% endfor %}</tbody>
   </table>
-</section>
-{% endif %}
-
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+  {% if me.role == 'nurse' %}<p class="sub" style="font-size:12px;margin:10px 0 0">담당하지 않는 환자의 이름은 가려서 표시합니다.</p>{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
 <script>
-var D = {{ chart | safe }};
-var cam = D.cam;
-// CAM 도넛
-new Chart(document.getElementById('c-cam'),{type:'doughnut',data:{
-  labels:['POSITIVE','NEGATIVE','UNASSESSABLE'],
-  datasets:[{data:[cam.POSITIVE||0,cam.NEGATIVE||0,cam.UNASSESSABLE||0],
-    backgroundColor:['#d64545','#23865f','#654d96'],borderWidth:2}]
-},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
-
-// RASS 막대
-new Chart(document.getElementById('c-rass'),{type:'bar',data:{
-  labels:D.rass.labels.map(function(v){return(v>=0?'+':'')+v;}),
-  datasets:[{label:'건수',data:D.rass.data,backgroundColor:'#3979d8',borderRadius:4}]
-},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
-  scales:{y:{beginAtZero:true},x:{grid:{display:false}}}}});
-
-// 주별 꺾은선
-new Chart(document.getElementById('c-weekly'),{type:'line',data:{
-  labels:D.weekly.labels,
-  datasets:[
-    {label:'전체 평가',data:D.weekly.total,borderColor:'#3979d8',backgroundColor:'rgba(57,121,216,0.1)',fill:true,tension:0.3},
-    {label:'POSITIVE',data:D.weekly.positive,borderColor:'#d64545',backgroundColor:'rgba(214,69,69,0.08)',fill:true,tension:0.3}
-  ]
-},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},
-  scales:{y:{beginAtZero:true},x:{grid:{display:false},ticks:{maxRotation:45}}}}});
-
-// 병동 막대
-new Chart(document.getElementById('c-ward'),{type:'bar',data:{
-  labels:D.wards.labels,
-  datasets:[
-    {label:'환자',data:D.wards.patients,backgroundColor:'#3979d8',borderRadius:4},
-    {label:'평가',data:D.wards.assessments,backgroundColor:'#23865f',borderRadius:4}
-  ]
-},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},
-  scales:{y:{beginAtZero:true},x:{grid:{display:false}}}}});
+const D = {{ charts|tojson }};
+if (!window.Chart) { document.querySelectorAll("canvas").forEach((c) => c.outerHTML = '<p class="note">차트 라이브러리(Chart.js)를 불러오지 못했습니다. 인터넷 연결을 확인하세요.</p>'); } else {
+new Chart(c1, { type: "doughnut", data: { labels: ["양성", "음성", "평가 불가"], datasets: [{ data: D.cam, backgroundColor: ["#c94040", "#2f6fb0", "#7a5cc0"] }] }, options: { plugins: { legend: { position: "right" } } } });
+new Chart(c2, { type: "bar", data: { labels: D.rass_labels, datasets: [{ label: "평가 건수", data: D.rass, backgroundColor: "#6cbf8a" }] }, options: { plugins: { legend: { display: false } } } });
+new Chart(c3, { data: { labels: D.trend.labels, datasets: [
+  { type: "line", label: "양성 건수", data: D.trend.pos, borderColor: "#c94040", backgroundColor: "#c94040", yAxisID: "y", tension: 0.2 },
+  { type: "line", label: "양성률(%)", data: D.trend.rate, borderColor: "#b26a00", borderDash: [5, 4], yAxisID: "y1", tension: 0.2, spanGaps: true } ] },
+  options: { scales: { y: { beginAtZero: true, title: { display: true, text: "건수" } }, y1: { position: "right", min: 0, max: 100, grid: { drawOnChartArea: false }, title: { display: true, text: "%" } } } } });
+new Chart(c4, { type: "bar", data: { labels: D.ward_labels, datasets: [
+  { label: "환자 수", data: D.ward_patients, backgroundColor: "#cdebd6" }, { label: "평가 건수", data: D.ward_assess, backgroundColor: "#6cbf8a" } ] } });
+}
 </script>
 {% endblock %}

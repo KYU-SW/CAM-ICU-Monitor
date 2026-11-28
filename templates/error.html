@@ -1,1 +1,9 @@
-{% extends 'base.html' %}{% block content %}<section class="result-card"><h1>{{ code }}</h1><p>{{ message }}</p><a class="button" href="{{ url_for('dashboard') }}">환자 목록으로</a></section>{% endblock %}
+{% extends "base.html" %}
+{% block title %}오류 {{ code }}{% endblock %}
+{% block content %}
+<div class="panel" style="text-align:center;padding:48px">
+  <div class="big">{{ code }}</div>
+  <p>{{ message }}</p>
+  <a class="btn ghost" href="{{ url_for('index') }}">처음으로</a>
+</div>
+{% endblock %}

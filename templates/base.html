@@ -1,43 +1,42 @@
-<!doctype html><html lang="ko"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{% block title %}KY CAM-ICU/RASS{% endblock %}</title>
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf" content="{{ csrf_token() }}">
+<title>{% block title %}KY CAM-ICU/RASS{% endblock %} · {{ APP_VERSION }}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-<link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
-<meta name="theme-color" content="#0f6e86">
-<link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/icon-192.png') }}">
-</head><body>
-<header>
-  <a class="brand" href="{% if current_user and current_user.role=='ADMIN' %}{{ url_for('admin') }}{% else %}{{ url_for('dashboard') }}{% endif %}">KY CAM-ICU · RASS</a>
-  {% if current_user %}<nav>
-    {% if current_user.role=='ADMIN' %}
-      <a href="{{ url_for('admin') }}">간호사 관리</a>
-      <a href="{{ url_for('admin_patients') }}">환자 관리</a>
-      <a href="{{ url_for('stats') }}">통계</a>
+{% block head %}{% endblock %}
+</head>
+<body>
+{% if me %}
+<header class="top">
+  <a class="logo" href="{{ url_for('index') }}">🏥 KY CAM-ICU/RASS<small>{{ APP_VERSION }}</small></a>
+  <nav>
+    {% set ep = request.endpoint %}
+    {% if me.role == 'nurse' %}
+      <a href="{{ url_for('dashboard') }}" class="{{ 'on' if ep in ('dashboard','assess','patient_detail','assessment_result') }}">담당 환자</a>
+      <a href="{{ url_for('handoff') }}" class="{{ 'on' if ep == 'handoff' }}">근무 인계</a>
+      <a href="{{ url_for('stats') }}" class="{{ 'on' if ep == 'stats' }}">통계</a>
+      <a href="{{ url_for('mypage') }}" class="{{ 'on' if ep == 'mypage' }}">마이페이지</a>
     {% else %}
-      <a href="{{ url_for('handover') }}">📝 인계</a>
-      <a href="{{ url_for('stats') }}">📊 통계</a>
-      <a href="{{ url_for('mypage') }}">마이페이지</a>
+      <a href="{{ url_for('admin_home') }}" class="{{ 'on' if ep in ('admin_home','admin_patient_form','patient_detail') }}">관리자</a>
+      <a href="{{ url_for('stats') }}" class="{{ 'on' if ep == 'stats' }}">통계</a>
+      <a href="{{ url_for('admin_audit') }}" class="{{ 'on' if ep == 'admin_audit' }}">감사 로그</a>
     {% endif %}
-    <a href="{{ url_for('logout') }}">로그아웃</a>
-  </nav>{% endif %}
+  </nav>
+  <div class="who">
+    <span>{{ me.name }} · {{ '관리자' if me.role == 'admin' else (me.ward|ward) }}</span>
+    <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>로그아웃</button></form>
+  </div>
 </header>
-{% if current_user and current_user.role=='NURSE' %}
-<div class="info-bar">
-  <span>🏥 KY병원</span>
-  <span>사번: {{ current_user.employee_no }}</span>
-  <span>{{ current_user.ward_name }}</span>
-  <span>{{ current_user.name }} 간호사</span>
-</div>
 {% endif %}
 <main>
-  {% for cat,msg in get_flashed_messages(with_categories=true) %}
-  <div class="alert {{ cat }}">{{ msg }}</div>{% endfor %}
+  {% for cat, msg in get_flashed_messages(with_categories=true) %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
   {% block content %}{% endblock %}
 </main>
-<footer>교육·시연용 시스템 · 실제 임상 판단을 대체하지 않습니다.</footer>
-<script>
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js');
-}
-</script>
-</body></html>
+<div class="disclaimer">교육·시연용 시스템입니다. 실제 임상 판단이나 의료진의 진단을 대체하지 않습니다. · 시간은 한국시간(KST) 기준</div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

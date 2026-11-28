@@ -1,643 +1,704 @@
-import json, os, sys, traceback
-from datetime import datetime, timedelta, timezone
+"""KY CAM-ICU/RASS v3 — Flask 애플리케이션.
+
+교육·시연용 시스템이며 실제 임상 판단이나 의료진의 진단을 대체하지 않는다.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import secrets
+import time
+from collections import Counter, defaultdict
+from datetime import timedelta
 from functools import wraps
-from flask import Flask, abort, flash, redirect, render_template, request, send_from_directory, session, url_for
+
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
+                   request, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
-from cam_icu_logic import calculate_cam_icu, derive_f3, OBSERVATION_OPTIONS
-from ai_rass import suggest_rass_ai
-from database import connect_db, init_db, log_action
 
-app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "cam-icu-rass-2025")
+import ai
+import db
+import logic
+from db import WARDS, audit, get_db
 
-print("[startup] DB 초기화 중...", flush=True)
-init_db()
-print("[startup] 완료", flush=True)
+CHART_JS_CDN = "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"
+PAGE_SIZE = 50
+LOCK_AFTER = 5
+LOCK_SECONDS = 300
 
-SORT_OPTIONS = {
-    "room":     ("병실 순",        "room_number ASC"),
-    "risk":     ("위험 순",        "CASE last_res WHEN 'POSITIVE' THEN 0 WHEN 'NEGATIVE' THEN 1 WHEN 'UNASSESSABLE' THEN 2 ELSE 3 END"),
-    "reassess": ("재평가 필요 순", "(last_at IS NOT NULL), last_at ASC"),
-    "name":     ("이름 순",        "name ASC"),
-    "recent":   ("최근 검사 순",   "(last_at IS NULL), last_at DESC"),
+
+def _secret_key():
+    if os.environ.get("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    path = os.path.join(os.path.dirname(os.path.abspath(db.db_path())), ".secret_key")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        key = secrets.token_hex(32)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(key)
+        return key
+
+
+def create_app(test_config: dict | None = None) -> Flask:
+    app = Flask(__name__)
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=os.environ.get("CAM_ICU_SECURE_COOKIE") == "1",
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        JSON_AS_ASCII=False,
+    )
+    if test_config:
+        app.config.update(test_config)
+    app.secret_key = app.config.get("SECRET_KEY") or _secret_key()
+    db.init_db(reset=os.environ.get("CAM_ICU_RESET_DB") == "1")
+    app.teardown_appcontext(db.close_db)
+    _register(app)
+    return app
+
+
+# ---------------- 공통 ----------------
+
+_failed: dict[str, list] = defaultdict(lambda: [0, 0.0])
+
+
+def current_user():
+    if "user" not in g:
+        uid = session.get("uid")
+        g.user = get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone() if uid else None
+    return g.user
+
+
+def login_required(role=None):
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            user = current_user()
+            if not user:
+                if request.path.startswith("/api/"):
+                    return jsonify(error="로그인이 필요합니다."), 401
+                return redirect(url_for("login", next=request.path))
+            if role and user["role"] != role:
+                abort(403)
+            return fn(*a, **kw)
+        return wrapper
+    return deco
+
+
+def load_patient(pid: int):
+    p = get_db().execute("SELECT * FROM patients WHERE id=?", (pid,)).fetchone()
+    if not p:
+        abort(404)
+    user = current_user()
+    if user["role"] != "admin" and p["nurse_id"] != user["id"]:
+        abort(403)
+    return p
+
+
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+
+LATEST_SQL = """
+SELECT p.*, a.id AS a_id, a.cam_result, a.final_rass, a.assessed_at, a.memo,
+       u.name AS nurse_name
+FROM patients p
+LEFT JOIN assessments a ON a.id = (
+    SELECT id FROM assessments WHERE patient_id = p.id
+    ORDER BY assessed_at DESC, id DESC LIMIT 1)
+LEFT JOIN users u ON u.id = p.nurse_id
+"""
+
+
+def enrich(rows, now=None):
+    now = now or logic.utcnow()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["reassess"] = logic.reassess_status(d.get("cam_result"), d.get("assessed_at"), now)
+        out.append(d)
+    return out
+
+
+SORTS = {
+    "room": ("병실 순", lambda d: d["room"]),
+    "risk": ("위험 순", lambda d: (logic.RISK_ORDER.get(d["cam_result"], 2),
+                                  -abs(d["final_rass"] or 0), d["room"])),
+    "reassess": ("재평가 필요 순", lambda d: (d["reassess"]["priority"],
+                                         d["reassess"]["seconds_left"] if d["reassess"]["seconds_left"] is not None else 0)),
+    "name": ("이름 순", lambda d: d["name"]),
+    "recent": ("최근 검사 순", lambda d: d["assessed_at"] or ""),
 }
 
-# ── 데코레이터 ─────────────────────────────────────────
-def login_required(f):
-    @wraps(f)
-    def w(*a, **k):
-        if "user_id" not in session:
+
+def sort_rows(rows, key):
+    key = key if key in SORTS else "room"
+    rows.sort(key=SORTS[key][1], reverse=(key == "recent"))
+    # 퇴원/전동 환자는 항상 뒤로
+    rows.sort(key=lambda d: d["status"] != "입원")
+    return key
+
+
+def _bool_field(v):
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no"):
+        return False
+    return None
+
+
+def _opt_int(v):
+    return None if v in (None, "") else v
+
+
+# ---------------- 라우트 ----------------
+
+def _register(app: Flask):
+
+    def chart_js_url():
+        # colab_start 가 내려받은 로컬 사본이 있으면 사용 (CDN 차단 환경 대비)
+        if os.path.exists(os.path.join(app.static_folder, "vendor", "chart.umd.min.js")):
+            return url_for("static", filename="vendor/chart.umd.min.js")
+        return CHART_JS_CDN
+
+    @app.context_processor
+    def inject():
+        return {"me": current_user(), "csrf_token": csrf_token, "WARDS": WARDS, "chart_js_url": chart_js_url,
+                "RASS_LABELS": logic.RASS_LABELS, "APP_VERSION": logic.APP_VERSION, "SOURCES": db.SOURCES,
+                "ai_provider": ai.configured_provider()}
+
+    app.jinja_env.filters["kst"] = logic.kst
+    app.jinja_env.filters["ward"] = lambda w: WARDS.get(w, w or "-")
+    app.jinja_env.filters["signed"] = lambda v: "-" if v is None else f"{v:+d}" if v else "0"
+
+    @app.before_request
+    def check_csrf():
+        if request.method == "POST":
+            token = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+            if not token or token != session.get("csrf"):
+                if request.path.startswith("/api/"):
+                    return jsonify(error="보안 토큰이 만료되었습니다. 새로고침 후 다시 시도하세요."), 400
+                flash("보안 토큰이 만료되었습니다. 다시 시도하세요.", "error")
+                return redirect(request.referrer or url_for("index"))
+
+    @app.after_request
+    def headers(resp):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
+
+    @app.errorhandler(403)
+    def forbidden(_e):
+        return render_template("error.html", code=403,
+                               message="담당하지 않은 환자이거나 접근 권한이 없습니다."), 403
+
+    @app.errorhandler(404)
+    def notfound(_e):
+        return render_template("error.html", code=404, message="페이지를 찾을 수 없습니다."), 404
+
+    @app.get("/healthz")
+    def healthz():
+        return {"ok": True, "version": logic.APP_VERSION}
+
+    @app.get("/")
+    def index():
+        user = current_user()
+        if not user:
             return redirect(url_for("login"))
-        return f(*a, **k)
-    return w
+        return redirect(url_for("admin_home" if user["role"] == "admin" else "dashboard"))
 
-def nurse_required(f):
-    @wraps(f)
-    def w(*a, **k):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        u = get_current_user()
-        if not u or u["role"] != "NURSE":
-            abort(403)
-        return f(*a, **k)
-    return w
-
-def admin_required(f):
-    @wraps(f)
-    def w(*a, **k):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        u = get_current_user()
-        if not u or u["role"] != "ADMIN":
-            abort(403)
-        return f(*a, **k)
-    return w
-
-# ── 헬퍼 ──────────────────────────────────────────────
-def get_current_user():
-    if "user_id" not in session:
-        return None
-    with connect_db() as db:
-        return db.execute(
-            "SELECT u.*, COALESCE(w.name,'관리자') AS ward_name "
-            "FROM users u LEFT JOIN wards w ON w.id=u.ward_id WHERE u.id=?",
-            (session["user_id"],)).fetchone()
-
-def get_assigned_patient(patient_id):
-    with connect_db() as db:
-        return db.execute(
-            "SELECT p.*, w.name AS ward_name FROM patients p "
-            "JOIN wards w ON w.id=p.ward_id "
-            "JOIN patient_assignments pa ON pa.patient_id=p.id "
-            "WHERE p.id=? AND pa.user_id=?",
-            (patient_id, session["user_id"])).fetchone()
-
-def get_patients_sorted(user_id, sort):
-    _, sql = SORT_OPTIONS.get(sort, SORT_OPTIONS["room"])
-    with connect_db() as db:
-        return db.execute(
-            "WITH pd AS ("
-            "  SELECT p.*,"
-            "    (SELECT cam_result FROM assessments a WHERE a.patient_id=p.id ORDER BY a.id DESC LIMIT 1) AS last_res,"
-            "    (SELECT assessed_at FROM assessments a WHERE a.patient_id=p.id ORDER BY a.id DESC LIMIT 1) AS last_at"
-            "  FROM patients p"
-            "  JOIN patient_assignments pa ON pa.patient_id=p.id"
-            "  WHERE pa.user_id=?"
-            f") SELECT * FROM pd ORDER BY {sql}",
-            (user_id,)).fetchall()
-
-@app.context_processor
-def inject_user():
-    return {"current_user": get_current_user()}
-
-# ── 인증 ──────────────────────────────────────────────
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if request.method == "POST":
-        username = request.form.get("username", "")
-        password = request.form.get("password", "")
-        with connect_db() as db:
-            user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        if user and check_password_hash(user["password_hash"], password):
+    # ---- 인증 ----
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if request.method == "POST":
+            username = request.form.get("username", "").strip()
+            password = request.form.get("password", "")
+            cnt, until = _failed[username]
+            if until > time.time():
+                flash(f"로그인 실패가 반복되어 {int(until - time.time())}초 동안 잠겼습니다.", "error")
+                return render_template("login.html", username=username), 429
+            conn = get_db()
+            user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            if not user or not check_password_hash(user["password_hash"], password):
+                cnt += 1
+                _failed[username] = [0, time.time() + LOCK_SECONDS] if cnt >= LOCK_AFTER else [cnt, 0.0]
+                audit(conn, None, "LOGIN_FAIL", username)
+                conn.commit()
+                flash("아이디 또는 비밀번호가 올바르지 않습니다.", "error")
+                return render_template("login.html", username=username), 401
+            _failed.pop(username, None)
             session.clear()
-            session["user_id"] = user["id"]
-            with connect_db() as db:
-                db.execute("UPDATE users SET last_login=datetime('now') WHERE id=?", (user["id"],))
-            log_action(user["id"], "LOGIN")
-            return redirect(url_for("admin") if user["role"] == "ADMIN" else url_for("dashboard"))
-        flash("아이디 또는 비밀번호를 확인해 주세요.", "error")
-    return render_template("login.html")
+            session.permanent = True
+            session["uid"] = user["id"]
+            conn.execute("UPDATE users SET last_login_at=? WHERE id=?",
+                         (logic.to_iso(logic.utcnow()), user["id"]))
+            audit(conn, user, "LOGIN")
+            conn.commit()
+            nxt = request.args.get("next", "")
+            if nxt.startswith("/") and not nxt.startswith("//"):
+                return redirect(nxt)
+            return redirect(url_for("index"))
+        return render_template("login.html", username="")
 
-@app.route("/logout")
-def logout():
-    uid = session.get("user_id")
-    session.clear()
-    if uid:
-        log_action(uid, "LOGOUT")
-    return redirect(url_for("login"))
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
 
-# ── 관리자: 간호사 관리 ───────────────────────────────
-@app.route("/admin")
-@admin_required
-def admin():
-    with connect_db() as db:
-        nurses = db.execute(
-            "SELECT u.*, COALESCE(w.name,'—') AS ward_name,"
-            " (SELECT COUNT(*) FROM patient_assignments pa WHERE pa.user_id=u.id) AS patient_count"
-            " FROM users u LEFT JOIN wards w ON w.id=u.ward_id"
-            " WHERE u.role='NURSE' ORDER BY u.id").fetchall()
-        wards = db.execute("SELECT * FROM wards ORDER BY id").fetchall()
-    return render_template("admin.html", nurses=nurses, wards=wards)
+    # ---- 간호사 대시보드 ----
+    @app.get("/dashboard")
+    @login_required("nurse")
+    def dashboard():
+        me = current_user()
+        rows = enrich(get_db().execute(LATEST_SQL + " WHERE p.nurse_id=? AND p.status='입원'",
+                                       (me["id"],)).fetchall())
+        sort = sort_rows(rows, request.args.get("sort", "room"))
+        counts = Counter(r["reassess"]["code"] for r in rows)
+        return render_template("dashboard.html", rows=rows, sort=sort, sorts=SORTS,
+                               counts=counts, hospital=os.environ.get("CAM_ICU_HOSPITAL", "KY 대학병원"))
 
-@app.route("/admin/nurses/new", methods=["GET", "POST"])
-@admin_required
-def register_nurse():
-    with connect_db() as db:
-        wards = db.execute("SELECT * FROM wards ORDER BY id").fetchall()
-    if request.method == "POST":
-        username    = request.form.get("username", "").strip()
-        name        = request.form.get("name", "").strip()
-        employee_no = request.form.get("employee_no", "").strip()
-        ward_id     = request.form.get("ward_id", "")
-        password    = request.form.get("password", "")
-        confirm     = request.form.get("confirm", "")
-        if not all([username, name, employee_no, ward_id, password]):
-            flash("모든 항목을 입력해 주세요.", "error")
-        elif password != confirm:
-            flash("비밀번호가 일치하지 않습니다.", "error")
-        elif len(password) < 4:
-            flash("비밀번호는 4자 이상이어야 합니다.", "error")
-        else:
+    # ---- 환자 상세 ----
+    @app.get("/patients/<int:pid>")
+    @login_required()
+    def patient_detail(pid):
+        p = load_patient(pid)
+        conn = get_db()
+        hist = conn.execute("SELECT * FROM assessments WHERE patient_id=? ORDER BY assessed_at DESC, id DESC",
+                            (pid,)).fetchall()
+        nurse = conn.execute("SELECT name FROM users WHERE id=?", (p["nurse_id"],)).fetchone()
+        chron = list(reversed(hist))[-60:]
+        chart = {"labels": [logic.kst(a["assessed_at"], "%m-%d %H:%M") for a in chron],
+                 "rass": [a["final_rass"] for a in chron],
+                 "cam": [a["cam_result"] for a in chron]}
+        latest = hist[0] if hist else None
+        rs = logic.reassess_status(latest["cam_result"] if latest else None,
+                                   latest["assessed_at"] if latest else None)
+        return render_template("patient.html", p=p, hist=hist, chart=chart, nurse=nurse,
+                               reassess=rs)
+
+    # ---- 평가 ----
+    @app.route("/patients/<int:pid>/assess", methods=["GET", "POST"])
+    @login_required("nurse")
+    def assess(pid):
+        p = load_patient(pid)
+        if p["source"] == "mimic_demo":
+            flash("MIMIC-IV Demo 실제 기록 환자는 조회만 가능합니다.", "error")
+            return redirect(url_for("patient_detail", pid=pid))
+        if p["status"] != "입원":
+            flash("입원 중인 환자만 평가할 수 있습니다.", "error")
+            return redirect(url_for("patient_detail", pid=pid))
+        form = request.form if request.method == "POST" else {}
+        error = None
+        if request.method == "POST":
             try:
-                pw = generate_password_hash(password, method="pbkdf2:sha256")
-                with connect_db() as db:
-                    db.execute(
-                        "INSERT INTO users(username,password_hash,name,employee_no,ward_id,role)"
-                        " VALUES(?,?,?,?,?,'NURSE')",
-                        (username, pw, name, employee_no, int(ward_id)))
-                log_action(session["user_id"], "NURSE_REGISTERED", f"username={username}")
-                flash(f"'{name}' 간호사 계정이 생성되었습니다.", "success")
-                return redirect(url_for("admin"))
-            except Exception as e:
-                flash("이미 사용 중인 아이디 또는 사번입니다." if "UNIQUE" in str(e) else f"오류: {e}", "error")
-    return render_template("nurse_register.html", wards=wards)
+                aid = _save_assessment(p, request.form)
+                return redirect(url_for("assessment_result", aid=aid))
+            except logic.ValidationError as e:
+                error = str(e)
+        return render_template("assess.html", p=p, form=form, error=error,
+                               procedure=logic.PROCEDURE, defs=logic.RASS_DEFINITIONS), (400 if error else 200)
 
-@app.route("/admin/nurses/<int:nurse_id>/delete", methods=["POST"])
-@admin_required
-def delete_nurse(nurse_id):
-    with connect_db() as db:
-        nurse = db.execute(
-            "SELECT * FROM users WHERE id=? AND role='NURSE'", (nurse_id,)).fetchone()
-    if not nurse:
-        flash("존재하지 않는 계정입니다.", "error")
-        return redirect(url_for("admin"))
-    if request.form.get("confirm_username", "") != nurse["username"]:
-        flash("아이디가 일치하지 않습니다.", "error")
-        return redirect(url_for("admin"))
-    if not check_password_hash(nurse["password_hash"], request.form.get("confirm_password", "")):
-        flash("비밀번호가 일치하지 않습니다.", "error")
-        return redirect(url_for("admin"))
-    with connect_db() as db:
-        db.execute("DELETE FROM patient_assignments WHERE user_id=?", (nurse_id,))
-        db.execute("DELETE FROM users WHERE id=?", (nurse_id,))
-    log_action(session["user_id"], "NURSE_DELETED", f"username={nurse['username']}")
-    flash(f"'{nurse['name']}' 간호사 계정을 삭제했습니다.", "success")
-    return redirect(url_for("admin"))
+    def _save_assessment(p, f):
+        me = current_user()
+        conn = get_db()
+        narrative = (f.get("narrative") or "").strip()
+        proc_rass = logic.rass_from_procedure(f.get("proc_observe"), f.get("proc_voice") or None,
+                                              f.get("proc_physical") or None)
+        final_rass = logic.parse_rass(f.get("final_rass"))
+        f1 = f2e = f4e = None
+        if final_rass >= -3:
+            f1 = _bool_field(f.get("f1"))
+            if _opt_int(f.get("f2_errors")) is not None:
+                f2e = logic.parse_count(f.get("f2_errors"), 0, 10, "F2 오류 개수")
+            if _opt_int(f.get("f4_errors")) is not None:
+                f4e = logic.parse_count(f.get("f4_errors"), 0, 5, "F4 오류 개수")
+        cam = logic.compute_cam_icu(final_rass, f1, f2e, f4e)
+        if cam["result"] == "UNASSESSABLE":
+            f2e = f4e = None
 
-# ── 관리자: 환자 관리 ─────────────────────────────────
-@app.route("/admin/patients")
-@admin_required
-def admin_patients():
-    q           = request.args.get("q", "").strip()
-    ward_filter = request.args.get("ward", "").strip()
-    page        = max(1, int(request.args.get("page", 1)))
-    per         = 50
-    off         = (page - 1) * per
+        ai_res = {"status": "NOT_RUN"}
+        run_id = f.get("ai_run_id")
+        if run_id:
+            run = conn.execute("SELECT * FROM ai_runs WHERE id=? AND user_id=? AND patient_id=?",
+                               (run_id, me["id"], p["id"])).fetchone()
+            if run and run["narrative"] == narrative:
+                ai_res = json.loads(run["result_json"])
+            elif run:
+                ai_res = {"status": "NOT_RUN",
+                          "reason": "AI 해석 후 관찰 서술이 수정되어 AI 결과를 연결하지 않았습니다."}
+        cur = conn.execute(
+            """INSERT INTO assessments(patient_id,nurse_id,nurse_name,assessed_at,proc_observe,proc_voice,
+               proc_physical,procedure_rass,narrative,ai_status,ai_rass,ai_criterion,ai_quotes,ai_reason,
+               ai_provider,ai_model,final_rass,f1,f2_errors,f2,f3,f4_errors,f4,cam_result,memo,is_synthetic)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+            (p["id"], me["id"], me["name"], logic.to_iso(logic.utcnow()),
+             f.get("proc_observe"), f.get("proc_voice") or None, f.get("proc_physical") or None,
+             proc_rass, narrative or None, ai_res["status"], ai_res.get("rass"),
+             ai_res.get("criterion"), json.dumps(ai_res.get("quotes") or [], ensure_ascii=False),
+             ai_res.get("reason"), ai_res.get("provider"), ai_res.get("model"), final_rass,
+             _b(cam["f1"]), f2e, _b(cam["f2"]), _b(cam["f3"]), f4e, _b(cam["f4"]),
+             cam["result"], (f.get("memo") or "").strip()[:1000] or None))
+        audit(conn, me, "ASSESSMENT_SAVE", f"patient:{p['id']}",
+              {"assessment_id": cur.lastrowid, "result": cam["result"], "final_rass": final_rass,
+               "ai_status": ai_res["status"]})
+        conn.commit()
+        return cur.lastrowid
 
-    with connect_db() as db:
-        wards  = db.execute("SELECT * FROM wards ORDER BY id").fetchall()
-        nurses = db.execute("SELECT * FROM users WHERE role='NURSE' ORDER BY name").fetchall()
-
-        # 병동별 환자 수 (탭 배지용)
-        ward_counts = {r[0]: r[1] for r in db.execute(
-            "SELECT ward_id, COUNT(*) FROM patients GROUP BY ward_id").fetchall()}
-        total_count = db.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
-
-        base_q = (
-            "SELECT p.*, w.name AS ward_name,"
-            " (SELECT u.name FROM patient_assignments pa JOIN users u ON u.id=pa.user_id"
-            "  WHERE pa.patient_id=p.id LIMIT 1) AS nurse_name"
-            " FROM patients p JOIN wards w ON w.id=p.ward_id"
-        )
-
-        conditions = []
-        params     = []
-
-        if q:
-            like = f"%{q}%"
-            conditions.append("(p.name LIKE ? OR p.patient_code LIKE ? OR p.room_number LIKE ?)")
-            params += [like, like, like]
-
-        if ward_filter:
-            conditions.append("p.ward_id=?")
-            params.append(int(ward_filter))
-
-        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-
-        count_q = f"SELECT COUNT(*) FROM patients p {where}"
-        total   = db.execute(count_q, params).fetchone()[0]
-
-        patients = db.execute(
-            f"{base_q} {where} ORDER BY p.patient_code LIMIT ? OFFSET ?",
-            params + [per, off]).fetchall()
-
-    return render_template("admin_patients.html",
-                           patients=patients, q=q, page=page,
-                           ward_filter=ward_filter,
-                           total=total, total_pages=(total + per - 1) // per,
-                           wards=wards, nurses=nurses,
-                           ward_counts=ward_counts, total_count=total_count)
-
-@app.route("/admin/patients/new", methods=["GET", "POST"])
-@admin_required
-def admin_patient_new():
-    with connect_db() as db:
-        wards  = db.execute("SELECT * FROM wards ORDER BY id").fetchall()
-        nurses = db.execute("SELECT * FROM users WHERE role='NURSE' ORDER BY name").fetchall()
-        max_n  = db.execute(
-            "SELECT MAX(CAST(REPLACE(patient_code,'P-','') AS INTEGER))"
-            " FROM patients WHERE patient_code LIKE 'P-%'").fetchone()[0] or 0
-    default_code = f"P-{max_n + 1:05d}"
-    if request.method == "POST":
-        f = request.form
+    @app.post("/api/ai-rass")
+    @login_required("nurse")
+    def api_ai_rass():
+        data = request.get_json(silent=True) or {}
         try:
-            with connect_db() as db:
-                db.execute(
-                    "INSERT INTO patients(patient_code,name,room_number,age,sex,ward_id,"
-                    "status,diagnosis,admission_date,sedative_use) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (f["patient_code"].strip(), f["name"].strip(), f["room_number"].strip(),
-                     int(f["age"]), f["sex"], int(f["ward_id"]),
-                     f.get("status", "입원중"), f.get("diagnosis", ""),
-                     f.get("admission_date", ""), 1 if f.get("sedative_use") else 0))
-                new_pid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-                nurse_id = f.get("nurse_id", "")
-                if nurse_id:
-                    db.execute(
-                        "INSERT OR IGNORE INTO patient_assignments(user_id,patient_id) VALUES(?,?)",
-                        (int(nurse_id), new_pid))
-            flash("환자가 추가되었습니다.", "success")
-            return redirect(url_for("admin_patients"))
-        except Exception as e:
-            flash(f"오류: {e}", "error")
-    return render_template("admin_patient_form.html",
-                           patient=None, default_code=default_code,
-                           wards=wards, nurses=nurses, assigned_nurse_id=None)
+            pid = int(data.get("patient_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="patient_id 가 필요합니다."), 400
+        p = load_patient(pid)
+        narrative = (data.get("narrative") or "").strip()
+        res = ai.suggest_rass(narrative)
+        conn = get_db()
+        cur = conn.execute("INSERT INTO ai_runs(user_id,patient_id,narrative,result_json,created_at) VALUES (?,?,?,?,?)",
+                           (current_user()["id"], p["id"], narrative, json.dumps(res, ensure_ascii=False),
+                            logic.to_iso(logic.utcnow())))
+        conn.commit()
+        res["run_id"] = cur.lastrowid
+        res["label"] = logic.RASS_LABELS.get(res["rass"]) if res["rass"] is not None else None
+        return jsonify(res)
 
-@app.route("/admin/patients/<int:patient_id>/edit", methods=["GET", "POST"])
-@admin_required
-def admin_patient_edit(patient_id):
-    with connect_db() as db:
-        patient  = db.execute("SELECT * FROM patients WHERE id=?", (patient_id,)).fetchone()
-        if not patient:
+    @app.get("/assessments/<int:aid>")
+    @login_required()
+    def assessment_result(aid):
+        a = get_db().execute("SELECT * FROM assessments WHERE id=?", (aid,)).fetchone()
+        if not a:
             abort(404)
-        wards    = db.execute("SELECT * FROM wards ORDER BY id").fetchall()
-        nurses   = db.execute("SELECT * FROM users WHERE role='NURSE' ORDER BY name").fetchall()
-        assigned = db.execute(
-            "SELECT user_id FROM patient_assignments WHERE patient_id=?",
-            (patient_id,)).fetchone()
-    if request.method == "POST":
-        f = request.form
-        try:
-            with connect_db() as db:
-                db.execute(
-                    "UPDATE patients SET name=?,room_number=?,age=?,sex=?,ward_id=?,"
-                    "status=?,diagnosis=?,admission_date=?,sedative_use=? WHERE id=?",
-                    (f["name"].strip(), f["room_number"].strip(), int(f["age"]),
-                     f["sex"], int(f["ward_id"]), f.get("status", "입원중"),
-                     f.get("diagnosis", ""), f.get("admission_date", ""),
-                     1 if f.get("sedative_use") else 0, patient_id))
-                db.execute("DELETE FROM patient_assignments WHERE patient_id=?", (patient_id,))
-                nurse_id = f.get("nurse_id", "")
-                if nurse_id:
-                    db.execute(
-                        "INSERT INTO patient_assignments(user_id,patient_id) VALUES(?,?)",
-                        (int(nurse_id), patient_id))
-            flash("환자 정보가 수정되었습니다.", "success")
-            return redirect(url_for("admin_patients"))
-        except Exception as e:
-            flash(f"오류: {e}", "error")
-    return render_template("admin_patient_form.html",
-                           patient=patient, default_code=None,
-                           wards=wards, nurses=nurses,
-                           assigned_nurse_id=assigned["user_id"] if assigned else None)
+        p = load_patient(a["patient_id"])
+        quotes = json.loads(a["ai_quotes"] or "[]")
+        proc_labels = {stage: {c: l for c, l, _ in opts} for stage, opts in logic.PROCEDURE.items()}
+        return render_template("result.html", a=a, p=p, quotes=quotes, proc_labels=proc_labels)
 
-@app.route("/admin/patients/<int:patient_id>/delete", methods=["POST"])
-@admin_required
-def admin_patient_delete(patient_id):
-    with connect_db() as db:
-        patient = db.execute("SELECT * FROM patients WHERE id=?", (patient_id,)).fetchone()
-        if not patient:
-            abort(404)
-        db.execute("DELETE FROM patient_assignments WHERE patient_id=?", (patient_id,))
-        db.execute("DELETE FROM assessments WHERE patient_id=?", (patient_id,))
-        db.execute("DELETE FROM patients WHERE id=?", (patient_id,))
-    flash(f"'{patient['name']}' 환자를 삭제했습니다.", "success")
-    return redirect(url_for("admin_patients"))
-
-# ── 통계 ──────────────────────────────────────────────
-@app.route("/stats")
-@login_required
-def stats():
-    user = get_current_user()
-    is_admin = user["role"] == "ADMIN"
-    # 간호사는 자기 병동 집계만, 환자 이름은 담당 환자만 본다.
-    pf = "" if is_admin else " AND p.ward_id=?"
-    pa = () if is_admin else (user["ward_id"],)
-    base = " FROM assessments a JOIN patients p ON p.id=a.patient_id WHERE 1=1" + pf
-    with connect_db() as db:
-        total_p  = db.execute("SELECT COUNT(*) FROM patients p WHERE 1=1" + pf, pa).fetchone()[0]
-        total_a  = db.execute("SELECT COUNT(*)" + base, pa).fetchone()[0]
-        recent_7 = db.execute(
-            "SELECT COUNT(*)" + base + " AND a.assessed_at>=datetime('now','-7 days')", pa).fetchone()[0]
-        cam_dist = {r["cam_result"]: r["cnt"] for r in db.execute(
-            "SELECT a.cam_result, COUNT(*) cnt" + base + " GROUP BY a.cam_result", pa).fetchall()}
-        rass_d   = db.execute(
-            "SELECT a.rass_score, COUNT(*) cnt" + base +
-            " GROUP BY a.rass_score ORDER BY a.rass_score", pa).fetchall()
-        weekly   = db.execute(
-            "SELECT strftime('%Y-%m-%d',a.assessed_at,'weekday 0','-6 days') AS wk,"
-            " COUNT(*) total, SUM(a.cam_result='POSITIVE') positive" + base +
-            " AND a.assessed_at>=datetime('now','-84 days')"
-            " GROUP BY wk ORDER BY wk", pa).fetchall()
-        ward_s   = db.execute(
-            "SELECT w.name, COUNT(DISTINCT p.id) patients,"
-            " COUNT(a.id) assessments,"
-            " SUM(CASE WHEN a.cam_result='POSITIVE' THEN 1 ELSE 0 END) positive"
-            " FROM wards w JOIN patients p ON p.ward_id=w.id"
-            " LEFT JOIN assessments a ON a.patient_id=p.id"
-            " WHERE 1=1" + pf + " GROUP BY w.id ORDER BY w.id", pa).fetchall()
-        if is_admin:
-            top_pos = db.execute(
-                "SELECT p.name, p.room_number, COUNT(*) cnt"
-                " FROM assessments a JOIN patients p ON p.id=a.patient_id"
-                " WHERE a.cam_result='POSITIVE'"
-                " GROUP BY a.patient_id ORDER BY cnt DESC LIMIT 10").fetchall()
-        else:
-            top_pos = db.execute(
-                "SELECT p.name, p.room_number, COUNT(*) cnt"
-                " FROM assessments a JOIN patients p ON p.id=a.patient_id"
-                " JOIN patient_assignments pa ON pa.patient_id=p.id AND pa.user_id=?"
-                " WHERE a.cam_result='POSITIVE'"
-                " GROUP BY a.patient_id ORDER BY cnt DESC LIMIT 10",
-                (user["id"],)).fetchall()
-    pos_rate = round(cam_dist.get("POSITIVE", 0) / total_a * 100, 1) if total_a else 0
-    chart = json.dumps({
-        "cam":    cam_dist,
-        "rass":   {"labels": [r["rass_score"] for r in rass_d],
-                   "data":   [r["cnt"] for r in rass_d]},
-        "weekly": {"labels":   [r["wk"] for r in weekly],
-                   "total":    [r["total"] for r in weekly],
-                   "positive": [r["positive"] or 0 for r in weekly]},
-        "wards":  {"labels":      [r["name"] for r in ward_s],
-                   "patients":    [r["patients"] for r in ward_s],
-                   "assessments": [r["assessments"] for r in ward_s]},
-    })
-    scope = "전체 병동" if is_admin else user["ward_name"]
-    return render_template("stats.html", scope=scope, is_admin=is_admin,
-                           total_p=total_p, total_a=total_a,
-                           recent_7=recent_7, pos_rate=pos_rate,
-                           chart=chart, ward_stats=ward_s, top_pos=top_pos)
-
-# ── 대시보드 ──────────────────────────────────────────
-@app.route("/")
-@nurse_required
-def dashboard():
-    sort = request.args.get("sort", "room")
-    if sort not in SORT_OPTIONS:
-        sort = "room"
-    patients = get_patients_sorted(session["user_id"], sort)
-    return render_template("dashboard.html", patients=patients,
-                           sort=sort, sort_options=SORT_OPTIONS)
-
-# ── PWA 서비스 워커 ───────────────────────────────────
-@app.route("/sw.js")
-def service_worker():
-    response = send_from_directory(app.static_folder, "sw.js")
-    response.headers["Cache-Control"] = "no-cache"
-    return response
-
-# ── 근무 인계 요약 ────────────────────────────────────
-REASSESS_HOURS = {"POSITIVE": 4, "NEGATIVE": 8}
-
-def format_kst(utc_dt):
-    return (utc_dt + timedelta(hours=9)).strftime("%m-%d %H:%M")
-
-def build_handover_item(patient, rows):
-    item = {"patient": patient, "latest": rows[0] if rows else None,
-            "flags": [], "priority": 9, "assessed_text": "—", "due_text": "—"}
-    if not rows:
-        item["flags"].append("미평가")
-        item["priority"] = 3
-        return item
-
-    latest = rows[0]
-    previous = rows[1] if len(rows) > 1 else None
-    assessed_at = datetime.strptime(latest["assessed_at"][:19], "%Y-%m-%d %H:%M:%S")
-    item["assessed_text"] = format_kst(assessed_at)
-
-    hours = REASSESS_HOURS.get(latest["cam_result"])
-    if hours:
-        due_at = assessed_at + timedelta(hours=hours)
-        item["due_text"] = format_kst(due_at)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        if due_at < now:
-            item["flags"].append("재평가 마감 초과")
-            item["priority"] = 0
-
-    if previous:
-        if latest["cam_result"] == "POSITIVE" and previous["cam_result"] != "POSITIVE":
-            item["flags"].append("POSITIVE 전환")
-            item["priority"] = min(item["priority"], 1)
-        elif latest["cam_result"] != "POSITIVE" and previous["cam_result"] == "POSITIVE":
-            item["flags"].append("POSITIVE 해제")
-        change = latest["rass_score"] - previous["rass_score"]
-        if abs(change) >= 2:
-            item["flags"].append(f"RASS {previous['rass_score']:+d} → {latest['rass_score']:+d}")
-            item["priority"] = min(item["priority"], 2)
-
-    if latest["cam_result"] == "POSITIVE":
-        item["priority"] = min(item["priority"], 2)
-    return item
-
-@app.route("/handover")
-@nurse_required
-def handover():
-    with connect_db() as db:
-        patients = db.execute(
-            "SELECT p.* FROM patients p "
-            "JOIN patient_assignments pa ON pa.patient_id=p.id "
-            "WHERE pa.user_id=? AND p.status='입원중' ORDER BY p.room_number",
-            (session["user_id"],)).fetchall()
+    # ---- 근무 인계 ----
+    @app.get("/handoff")
+    @login_required("nurse")
+    def handoff():
+        me = current_user()
+        conn = get_db()
+        pts = conn.execute("SELECT * FROM patients WHERE nurse_id=? AND status='입원'", (me["id"],)).fetchall()
+        now = logic.utcnow()
         items = []
-        for patient in patients:
-            rows = db.execute(
-                "SELECT rass_score, cam_result, assessed_at, memo FROM assessments "
-                "WHERE patient_id=? ORDER BY assessed_at DESC, id DESC LIMIT 2",
-                (patient["id"],)).fetchall()
-            items.append(build_handover_item(patient, rows))
-    items.sort(key=lambda item: item["priority"])
-    return render_template("handover.html", items=items)
+        for p in pts:
+            last2 = conn.execute("SELECT * FROM assessments WHERE patient_id=? ORDER BY assessed_at DESC, id DESC LIMIT 2",
+                                 (p["id"],)).fetchall()
+            cur = last2[0] if last2 else None
+            prev = last2[1] if len(last2) > 1 else None
+            rs = logic.reassess_status(cur["cam_result"] if cur else None,
+                                       cur["assessed_at"] if cur else None, now)
+            flags = []
+            if not cur:
+                flags.append(("never", "미평가"))
+            if rs["code"] == "overdue":
+                flags.append(("overdue", "재평가 마감 초과"))
+            if cur and prev:
+                if cur["cam_result"] == "POSITIVE" and prev["cam_result"] != "POSITIVE":
+                    flags.append(("pos_new", "CAM-ICU 양성 전환"))
+                elif prev["cam_result"] == "POSITIVE" and cur["cam_result"] != "POSITIVE":
+                    flags.append(("pos_off", "CAM-ICU 양성 해제"))
+                if abs(cur["final_rass"] - prev["final_rass"]) >= 2:
+                    flags.append(("rass", f"RASS {prev['final_rass']:+d} → {cur['final_rass']:+d}"))
+            weight = {"overdue": 0, "pos_new": 1, "never": 2, "rass": 3, "pos_off": 4}
+            pr = min([weight[c] for c, _ in flags], default=9)
+            if pr == 9 and cur and cur["cam_result"] == "POSITIVE":
+                pr = 5
+            items.append({"p": p, "cur": cur, "prev": prev, "rs": rs, "flags": flags, "priority": pr})
+        items.sort(key=lambda x: (x["priority"], x["p"]["room"]))
+        return render_template("handoff.html", items=items, now=logic.to_iso(now))
 
-# ── 환자 상세 ─────────────────────────────────────────
-@app.route("/patients/<int:patient_id>")
-@login_required
-def patient_detail(patient_id):
-    patient = get_assigned_patient(patient_id)
-    if not patient:
-        abort(403)
-    with connect_db() as db:
-        records = db.execute(
-            "SELECT a.*, u.name AS nurse_name FROM assessments a"
-            " JOIN users u ON u.id=a.nurse_id"
-            " WHERE a.patient_id=? ORDER BY a.id DESC",
-            (patient_id,)).fetchall()
-    r_list = list(reversed(list(records)))
-    cm = {"POSITIVE": "#d64545", "NEGATIVE": "#23865f", "UNASSESSABLE": "#654d96"}
-    chart = json.dumps({
-        "labels":  [r["assessed_at"][:16] for r in r_list],
-        "rass":    [r["rass_score"] for r in r_list],
-        "colors":  [cm.get(r["cam_result"], "#6b7b8d") for r in r_list],
-        "results": [r["cam_result"] for r in r_list],
-    })
-    return render_template("patient_detail.html",
-                           patient=patient, records=records, chart_data=chart)
+    # ---- 마이페이지 ----
+    @app.get("/mypage")
+    @login_required("nurse")
+    def mypage():
+        me = current_user()
+        conn = get_db()
+        st = dict(conn.execute("SELECT cam_result, COUNT(*) FROM assessments WHERE nurse_id=? GROUP BY cam_result",
+                               (me["id"],)).fetchall())
+        stats = {"total": sum(st.values()), "pos": st.get("POSITIVE", 0),
+                 "neg": st.get("NEGATIVE", 0), "una": st.get("UNASSESSABLE", 0)}
+        rows = enrich(conn.execute(LATEST_SQL + " WHERE p.nurse_id=?", (me["id"],)).fetchall())
+        sort = sort_rows(rows, request.args.get("sort", "room"))
+        return render_template("mypage.html", stats=stats, rows=rows, sort=sort, sorts=SORTS,
+                               statuses=db.PATIENT_STATUSES)
 
-# ── 환자 상태 수정 ────────────────────────────────────
-@app.route("/patients/<int:patient_id>/status", methods=["POST"])
-@login_required
-def update_patient_status(patient_id):
-    patient = get_assigned_patient(patient_id)
-    if not patient:
-        abort(403)
-    status = request.form.get("status", "")
-    if status not in ("입원중", "외출", "퇴원"):
-        abort(400)
-    with connect_db() as db:
-        db.execute("UPDATE patients SET status=? WHERE id=?", (status, patient_id))
-    flash(f"{patient['name']} 상태를 '{status}'로 변경했습니다.", "success")
-    return redirect(request.referrer or url_for("mypage"))
+    @app.post("/api/patients/<int:pid>/status")
+    @login_required()
+    def api_patient_status(pid):
+        p = load_patient(pid)
+        if p["source"] == "mimic_demo":
+            return jsonify(error="MIMIC-IV Demo 실제 기록 환자는 상태를 변경할 수 없습니다."), 400
+        status = (request.get_json(silent=True) or {}).get("status")
+        if status not in db.PATIENT_STATUSES:
+            return jsonify(error="잘못된 상태 값입니다."), 400
+        conn = get_db()
+        conn.execute("UPDATE patients SET status=? WHERE id=?", (status, pid))
+        audit(conn, current_user(), "PATIENT_STATUS", f"patient:{pid}", {"from": p["status"], "to": status})
+        conn.commit()
+        return jsonify(ok=True, status=status)
 
-# ── 평가 ──────────────────────────────────────────────
-@app.route("/patients/<int:patient_id>/assess", methods=["GET", "POST"])
-@nurse_required
-def assessment(patient_id):
-    patient = get_assigned_patient(patient_id)
-    if not patient:
-        abort(403)
-    suggestion = None
-    form_data  = {}
-    with connect_db() as db:
-        prev = db.execute(
-            "SELECT * FROM assessments WHERE patient_id=? ORDER BY id DESC LIMIT 1",
-            (patient_id,)).fetchone()
-    if request.method == "POST":
-        form_data = {key: request.form.get(key, "") for key in
-                     ("observation_index", "narrative", "rass_score", "memo",
-                      "feature1", "feature2", "feature4")}
-        narrative = form_data["narrative"].strip()
-        action = request.form.get("action", "save")
+    # ---- 통계 ----
+    @app.get("/stats")
+    @login_required()
+    def stats():
+        me = current_user()
+        conn = get_db()
+        if me["role"] == "admin":
+            ward = request.args.get("ward")
+            wards = [ward] if ward in WARDS else list(WARDS)
+        else:
+            ward = me["ward"]
+            wards = [me["ward"]]
+        src = request.args.get("src", "")
+        src = src if src in db.SOURCES else ""
+        ph = ",".join("?" * len(wards))
+        sw, sa = (" AND p.source=?", [src]) if src else ("", [])
+        total_pat = conn.execute(f"SELECT COUNT(*) FROM patients p WHERE p.ward IN ({ph}){sw}", wards + sa).fetchone()[0]
+        rows = conn.execute(
+            f"""SELECT a.final_rass, a.cam_result, a.assessed_at, p.ward FROM assessments a
+                JOIN patients p ON p.id=a.patient_id WHERE p.ward IN ({ph}){sw}""", wards + sa).fetchall()
+        cam = Counter(r["cam_result"] for r in rows)
+        assessable = cam["POSITIVE"] + cam["NEGATIVE"]
+        now = logic.utcnow()
+        week_ago = logic.to_iso(now - timedelta(days=7))
+        last7 = sum(1 for r in rows if r["assessed_at"] >= week_ago)
+        rass_dist = Counter(r["final_rass"] for r in rows)
 
-        if action == "suggest":
-            suggestion = suggest_rass_ai(narrative)
-            # 저장할 때 같은 서술에 대한 AI 결과인지 서버에서 확인하기 위해 세션에 보관
-            session["ai_suggestion"] = {"patient_id": patient_id, "narrative": narrative,
-                                        **suggestion}
-            log_action(session["user_id"], "AI_SUGGEST",
-                       f"patient_id={patient_id} status={suggestion['status']}")
-            return render_template("assessment.html", patient=patient,
-                                   suggestion=suggestion, form_data=form_data,
-                                   obs_options=OBSERVATION_OPTIONS, prev=prev)
+        # 최근 12주 (KST 기준, 이번 주 포함)
+        today = now.astimezone(logic.KST).date()
+        week0 = today - timedelta(days=today.weekday()) - timedelta(weeks=11)
+        weeks = [week0 + timedelta(weeks=i) for i in range(12)]
+        wk_pos, wk_all = Counter(), Counter()
+        for r in rows:
+            d = logic.from_iso(r["assessed_at"]).astimezone(logic.KST).date()
+            if d >= week0:
+                idx = (d - week0).days // 7
+                if r["cam_result"] != "UNASSESSABLE":
+                    wk_all[idx] += 1
+                if r["cam_result"] == "POSITIVE":
+                    wk_pos[idx] += 1
+        trend = {"labels": [w.strftime("%m/%d") for w in weeks],
+                 "pos": [wk_pos[i] for i in range(12)],
+                 "rate": [round(100 * wk_pos[i] / wk_all[i], 1) if wk_all[i] else None for i in range(12)]}
 
-        saved_ai = session.get("ai_suggestion") or {}
-        if saved_ai.get("patient_id") == patient_id and saved_ai.get("narrative") == narrative and narrative:
-            suggestion = saved_ai
-        try:
-            obs_str = form_data["observation_index"]
-            if not obs_str.isdigit() or int(obs_str) >= len(OBSERVATION_OPTIONS):
-                raise ValueError("표준 절차 관찰 결과를 선택해 주세요.")
-            obs_text = OBSERVATION_OPTIONS[int(obs_str)][0]
-            if not form_data["rass_score"]:
-                raise ValueError("최종 RASS 점수를 선택해 주세요.")
-            rass = int(form_data["rass_score"])
-            memo = form_data["memo"].strip()
-            if rass <= -4:
-                cam_result = calculate_cam_icu(rass)
-                db_feat    = (None, None, None, None)
+        ward_rows = []
+        for w in wards:
+            wr = [r for r in rows if r["ward"] == w]
+            c = Counter(r["cam_result"] for r in wr)
+            npat = conn.execute(f"SELECT COUNT(*), SUM(status='입원') FROM patients p WHERE ward=?{sw}", [w] + sa).fetchone()
+            ward_rows.append({"ward": w, "patients": npat[0], "admitted": npat[1] or 0, "assess": len(wr),
+                              "pos": c["POSITIVE"], "neg": c["NEGATIVE"], "una": c["UNASSESSABLE"],
+                              "rate": _rate(c["POSITIVE"], c["POSITIVE"] + c["NEGATIVE"])})
+        top = conn.execute(
+            f"""SELECT p.id, p.name, p.code, p.room, p.ward, p.nurse_id, COUNT(*) AS n
+                FROM assessments a JOIN patients p ON p.id=a.patient_id
+                WHERE a.cam_result='POSITIVE' AND p.ward IN ({ph}){sw}
+                GROUP BY p.id ORDER BY n DESC, p.id LIMIT 10""", wards + sa).fetchall()
+        top_rows = []
+        for t in top:
+            visible = me["role"] == "admin" or t["nurse_id"] == me["id"]
+            top_rows.append({**dict(t), "visible": visible,
+                             "display": t["name"] if visible else _mask(t["name"])})
+        charts = {
+            "cam": [cam["POSITIVE"], cam["NEGATIVE"], cam["UNASSESSABLE"]],
+            "rass_labels": [f"{s:+d}" if s else "0" for s in range(-5, 5)],
+            "rass": [rass_dist.get(s, 0) for s in range(-5, 5)],
+            "trend": trend,
+            "ward_labels": [WARDS[w["ward"]] for w in ward_rows],
+            "ward_patients": [w["patients"] for w in ward_rows],
+            "ward_assess": [w["assess"] for w in ward_rows],
+        }
+        summary = {"patients": total_pat, "assess": len(rows),
+                   "pos_rate": _rate(cam["POSITIVE"], assessable),
+                   "pos_rate_all": _rate(cam["POSITIVE"], len(rows)), "last7": last7}
+        return render_template("stats.html", summary=summary, ward_rows=ward_rows, top=top_rows,
+                               charts=charts, ward=ward, src=src, scope_all=me["role"] == "admin" and ward not in WARDS)
+
+    # ---- 관리자 ----
+    @app.get("/admin")
+    @login_required("admin")
+    def admin_home():
+        conn = get_db()
+        nurses = conn.execute(
+            """SELECT u.*, (SELECT COUNT(*) FROM patients p WHERE p.nurse_id=u.id AND p.status='입원') AS n_active,
+               (SELECT COUNT(*) FROM patients p WHERE p.nurse_id=u.id) AS n_all
+               FROM users u WHERE role='nurse' ORDER BY u.id""").fetchall()
+        ward = request.args.get("ward", "")
+        q = request.args.get("q", "").strip()
+        status = request.args.get("status", "")
+        where, args = [], []
+        if ward in WARDS:
+            where.append("p.ward=?"); args.append(ward)
+        if status in db.PATIENT_STATUSES:
+            where.append("p.status=?"); args.append(status)
+        src = request.args.get("src", "")
+        if src in db.SOURCES:
+            where.append("p.source=?"); args.append(src)
+        if q:
+            where.append("(p.name LIKE ? OR p.code LIKE ? OR p.room LIKE ?)")
+            args += [f"%{q}%"] * 3
+        wsql = (" WHERE " + " AND ".join(where)) if where else ""
+        total = conn.execute(f"SELECT COUNT(*) FROM patients p{wsql}", args).fetchone()[0]
+        pages = max(1, math.ceil(total / PAGE_SIZE))
+        page = min(max(1, request.args.get("page", 1, type=int)), pages)
+        pts = conn.execute(
+            f"""SELECT p.*, u.name AS nurse_name FROM patients p LEFT JOIN users u ON u.id=p.nurse_id{wsql}
+                ORDER BY (p.status='입원') DESC, p.ward, p.room, p.id LIMIT ? OFFSET ?""",
+            args + [PAGE_SIZE, (page - 1) * PAGE_SIZE]).fetchall()
+        return render_template("admin.html", nurses=nurses, pts=pts, total=total, page=page, pages=pages,
+                               ward=ward, q=q, status=status, src=src, statuses=db.PATIENT_STATUSES)
+
+    @app.post("/admin/nurses")
+    @login_required("admin")
+    def admin_nurse_create():
+        f = request.form
+        username, pw = f.get("username", "").strip(), f.get("password", "")
+        name, emp, ward = f.get("name", "").strip(), f.get("employee_no", "").strip(), f.get("ward")
+        if not (username and pw and name and ward in WARDS):
+            flash("아이디, 비밀번호, 이름, 병동은 필수입니다.", "error")
+            return redirect(url_for("admin_home"))
+        if len(pw) < 4:
+            flash("비밀번호는 4자 이상이어야 합니다.", "error")
+            return redirect(url_for("admin_home"))
+        conn = get_db()
+        if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            flash("이미 사용 중인 아이디입니다.", "error")
+            return redirect(url_for("admin_home"))
+        conn.execute("INSERT INTO users(username,password_hash,name,role,employee_no,ward,created_at) VALUES (?,?,?,?,?,?,?)",
+                     (username, generate_password_hash(pw, method="pbkdf2:sha256"), name, "nurse", emp, ward,
+                      logic.to_iso(logic.utcnow())))
+        audit(conn, current_user(), "NURSE_CREATE", username)
+        conn.commit()
+        flash(f"간호사 {name}({username}) 계정을 등록했습니다.", "ok")
+        return redirect(url_for("admin_home"))
+
+    @app.post("/admin/nurses/<int:uid>/delete")
+    @login_required("admin")
+    def admin_nurse_delete(uid):
+        conn = get_db()
+        n = conn.execute("SELECT * FROM users WHERE id=? AND role='nurse'", (uid,)).fetchone()
+        if not n:
+            abort(404)
+        if (request.form.get("confirm_username") != n["username"]
+                or not check_password_hash(n["password_hash"], request.form.get("confirm_password", ""))):
+            flash("삭제 확인 실패: 해당 간호사의 아이디와 비밀번호가 일치하지 않습니다.", "error")
+            return redirect(url_for("admin_home"))
+        conn.execute("UPDATE patients SET nurse_id=NULL WHERE nurse_id=?", (uid,))
+        conn.execute("DELETE FROM users WHERE id=?", (uid,))
+        audit(conn, current_user(), "NURSE_DELETE", n["username"])
+        conn.commit()
+        flash(f"{n['name']} 계정을 삭제했습니다. 담당 환자는 미배정 상태가 되었습니다.", "ok")
+        return redirect(url_for("admin_home"))
+
+    def _patient_form_values(f):
+        vals = {k: (f.get(k) or "").strip() for k in
+                ("name", "room", "age", "sex", "ward", "status", "diagnosis", "admitted_on", "nurse_id")}
+        vals["sedation"] = 1 if f.get("sedation") else 0
+        if not vals["name"] or not vals["room"] or vals["ward"] not in WARDS:
+            raise logic.ValidationError("이름, 병실, 병동은 필수입니다.")
+        if vals["sex"] not in ("M", "F"):
+            raise logic.ValidationError("성별을 선택하세요.")
+        if vals["status"] not in db.PATIENT_STATUSES:
+            raise logic.ValidationError("상태 값이 올바르지 않습니다.")
+        vals["age"] = logic.parse_count(vals["age"], 0, 120, "나이") if vals["age"] else None
+        vals["nurse_id"] = int(vals["nurse_id"]) if vals["nurse_id"] else None
+        if vals["nurse_id"]:
+            n = get_db().execute("SELECT ward FROM users WHERE id=? AND role='nurse'", (vals["nurse_id"],)).fetchone()
+            if not n:
+                raise logic.ValidationError("존재하지 않는 간호사입니다.")
+        return vals
+
+    @app.route("/admin/patients/new", methods=["GET", "POST"])
+    @app.route("/admin/patients/<int:pid>/edit", methods=["GET", "POST"])
+    @login_required("admin")
+    def admin_patient_form(pid=None):
+        conn = get_db()
+        p = conn.execute("SELECT * FROM patients WHERE id=?", (pid,)).fetchone() if pid else None
+        if pid and not p:
+            abort(404)
+        if p and p["source"] == "mimic_demo":
+            flash("MIMIC-IV Demo 실제 기록 환자는 수정할 수 없습니다 (원자료 보존).", "error")
+            return redirect(url_for("patient_detail", pid=pid))
+        nurses = conn.execute("SELECT id,name,username,ward FROM users WHERE role='nurse' ORDER BY ward,name").fetchall()
+        if request.method == "POST":
+            try:
+                v = _patient_form_values(request.form)
+            except logic.ValidationError as e:
+                flash(str(e), "error")
+                return render_template("patient_form.html", p=request.form, pid=pid, nurses=nurses,
+                                       statuses=db.PATIENT_STATUSES), 400
+            cols = ["name", "room", "age", "sex", "ward", "status", "diagnosis", "admitted_on", "sedation", "nurse_id"]
+            if p:
+                conn.execute(f"UPDATE patients SET {', '.join(c + '=?' for c in cols)} WHERE id=?",
+                             [v[c] for c in cols] + [pid])
+                changes = {c: [p[c], v[c]] for c in cols if str(p[c] if p[c] is not None else "") != str(v[c] if v[c] is not None else "")}
+                audit(conn, current_user(), "PATIENT_UPDATE", f"patient:{pid}", changes)
             else:
-                for i in (1, 2, 4):
-                    if form_data[f"feature{i}"] not in {"yes", "no"}:
-                        raise ValueError("CAM-ICU 특징 F1, F2, F4를 모두 선택해 주세요.")
-                f1, f2, f4 = (form_data[f"feature{i}"] == "yes" for i in (1, 2, 4))
-                db_feat    = (f1, f2, derive_f3(rass), f4)
-                cam_result = calculate_cam_icu(rass, f1, f2, f4)
-            ai_status = suggestion["status"] if suggestion else "NOT_RUN"
-            ai_score  = suggestion["score"] if suggestion else None
-            ai_reason = suggestion["reason"] if suggestion else ""
-            ai_evid   = suggestion.get("evidence", "") if suggestion else ""
-            with connect_db() as db:
-                cur = db.execute(
-                    "INSERT INTO assessments(patient_id,nurse_id,observation,narrative,"
-                    "ai_status,ai_rass,ai_reason,ai_evidence,"
-                    "rass_score,feature1,feature2,feature3,feature4,cam_result,memo)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (patient_id, session["user_id"], obs_text, narrative,
-                     ai_status, ai_score, ai_reason, ai_evid,
-                     rass, *db_feat, cam_result, memo))
-                new_assessment_id = cur.lastrowid
-            session.pop("ai_suggestion", None)
-            log_action(session["user_id"], "ASSESSMENT_CREATED",
-                       f"assessment_id={new_assessment_id}")
-            return redirect(url_for("result", assessment_id=new_assessment_id))
-        except (ValueError, TypeError) as e:
-            flash(str(e), "error")
-    return render_template("assessment.html", patient=patient,
-                           suggestion=suggestion, form_data=form_data,
-                           obs_options=OBSERVATION_OPTIONS, prev=prev)
+                last = conn.execute("SELECT MAX(id) FROM patients").fetchone()[0] or 0
+                code = f"P{last + 1:06d}"
+                while conn.execute("SELECT 1 FROM patients WHERE code=?", (code,)).fetchone():
+                    last += 1
+                    code = f"P{last + 1:06d}"
+                cur = conn.execute(
+                    f"INSERT INTO patients(code,{','.join(cols)},created_at) VALUES (?,{','.join('?' * len(cols))},?)",
+                    [code] + [v[c] for c in cols] + [logic.to_iso(logic.utcnow())])
+                pid = cur.lastrowid
+                audit(conn, current_user(), "PATIENT_CREATE", f"patient:{pid}", {"code": code})
+            conn.commit()
+            flash("환자 정보를 저장했습니다.", "ok")
+            return redirect(url_for("admin_home", q=v["name"]))
+        return render_template("patient_form.html", p=p, pid=pid, nurses=nurses, statuses=db.PATIENT_STATUSES)
 
-# ── 결과 ──────────────────────────────────────────────
-@app.route("/results/<int:assessment_id>")
-@login_required
-def result(assessment_id):
-    with connect_db() as db:
-        row = db.execute(
-            "SELECT a.*, p.name AS patient_name, p.room_number, u.name AS nurse_name"
-            " FROM assessments a"
-            " JOIN patients p ON p.id=a.patient_id"
-            " JOIN users u ON u.id=a.nurse_id"
-            " JOIN patient_assignments pa ON pa.patient_id=p.id"
-            " WHERE a.id=? AND pa.user_id=?",
-            (assessment_id, session["user_id"])).fetchone()
-    if not row:
-        abort(403)
-    return render_template("result.html", row=row)
+    @app.post("/admin/patients/<int:pid>/delete")
+    @login_required("admin")
+    def admin_patient_delete(pid):
+        conn = get_db()
+        p = conn.execute("SELECT * FROM patients WHERE id=?", (pid,)).fetchone()
+        if not p:
+            abort(404)
+        n = conn.execute("SELECT COUNT(*) FROM assessments WHERE patient_id=?", (pid,)).fetchone()[0]
+        conn.execute("DELETE FROM patients WHERE id=?", (pid,))
+        audit(conn, current_user(), "PATIENT_DELETE", f"patient:{pid}",
+              {"code": p["code"], "name": p["name"], "assessments_deleted": n})
+        conn.commit()
+        flash(f"{p['name']}({p['code']}) 환자와 평가 기록 {n}건을 삭제했습니다.", "ok")
+        return redirect(url_for("admin_home"))
 
-# ── 마이페이지 ────────────────────────────────────────
-@app.route("/mypage")
-@nurse_required
-def mypage():
-    sort = request.args.get("sort", "room")
-    if sort not in SORT_OPTIONS:
-        sort = "room"
-    with connect_db() as db:
-        stats = db.execute(
-            "SELECT COUNT(*) total,"
-            " SUM(cam_result='POSITIVE') positive,"
-            " SUM(cam_result='NEGATIVE') negative,"
-            " SUM(cam_result='UNASSESSABLE') unassessable"
-            " FROM assessments WHERE nurse_id=?",
-            (session["user_id"],)).fetchone()
-    patients = get_patients_sorted(session["user_id"], sort)
-    return render_template("mypage.html", stats=stats, patients=patients,
-                           sort=sort, sort_options=SORT_OPTIONS)
+    @app.get("/admin/audit")
+    @login_required("admin")
+    def admin_audit():
+        logs = get_db().execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 300").fetchall()
+        return render_template("audit.html", logs=logs)
 
-# ── 에러 핸들러 ───────────────────────────────────────
-@app.errorhandler(403)
-def e403(_):
-    return render_template("error.html", code=403, message="접근 권한이 없습니다."), 403
 
-@app.errorhandler(404)
-def e404(_):
-    return render_template("error.html", code=404, message="페이지를 찾을 수 없습니다."), 404
+def _b(v):
+    return None if v is None else int(bool(v))
 
-@app.errorhandler(Exception)
-def e500(e):
-    print("\n" + "=" * 60, flush=True)
-    print(f"[ERROR] {type(e).__name__}: {e}", flush=True)
-    traceback.print_exc(file=sys.stdout)
-    sys.stdout.flush()
-    print("=" * 60 + "\n", flush=True)
-    return render_template("error.html", code=500,
-                           message=f"서버 오류: {type(e).__name__}: {e}"), 500
+
+def _rate(n, d):
+    return round(100 * n / d, 1) if d else 0.0
+
+
+def _mask(name):
+    return name[0] + "*" * (len(name) - 1) if name else "-"
+
+
+app = None
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+    app = create_app()
+    port = int(os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "127.0.0.1")
+    print(f"KY CAM-ICU/RASS {logic.APP_VERSION} → http://{host}:{port}")
+    app.run(host=host, port=port, debug=False, threaded=True)

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% from "_macros.html" import cam, countdown %}
+{% block title %}근무 인계{% endblock %}
+{% block content %}
+<div class="row">
+  <div><h1>근무 인계 요약</h1><p class="sub">{{ me.ward|ward }} · {{ me.name }} · 작성 {{ now|kst }} · 확인이 필요한 순서로 정렬</p></div>
+  <span class="spacer"></span><button class="btn ghost" onclick="window.print()">인쇄</button>
+</div>
+<div class="panel">
+  <table>
+    <thead><tr><th>병실</th><th>환자</th><th>확인 사항</th><th>최근 CAM-ICU</th><th>최근 RASS</th><th>마지막 평가</th><th>재평가 마감</th><th>메모</th></tr></thead>
+    <tbody>
+    {% for it in items %}
+      <tr>
+        <td>{{ it.p.room }}</td>
+        <td><a href="{{ url_for('patient_detail', pid=it.p.id) }}"><b>{{ it.p.name }}</b></a></td>
+        <td class="flags">{% for code, label in it.flags %}<span class="badge f-{{ code }}">{{ label }}</span>{% else %}<span style="color:var(--muted);font-size:13px">특이사항 없음</span>{% endfor %}</td>
+        <td>{{ cam(it.cur.cam_result if it.cur else none) }}</td>
+        <td>{{ it.cur.final_rass|signed if it.cur else '-' }}</td>
+        <td>{{ it.cur.assessed_at|kst('%m-%d %H:%M') if it.cur else '-' }}</td>
+        <td>{% if it.rs.due %}{{ it.rs.due|kst('%m-%d %H:%M') }}<br>{% endif %}{{ countdown(it.rs) }}</td>
+        <td style="max-width:240px;font-size:13px">{{ it.cur.memo if it.cur and it.cur.memo else '' }}</td>
+      </tr>
+    {% else %}<tr><td colspan="8" style="color:var(--muted)">담당 입원 환자가 없습니다.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <p class="sub" style="font-size:12px;margin:10px 0 0">표시 기준: 재평가 마감 초과 · CAM-ICU 양성 전환/해제(직전 평가 대비) · RASS 2점 이상 변화 · 미평가</p>
+</div>
+{% endblock %}

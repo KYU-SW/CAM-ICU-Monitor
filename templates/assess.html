@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% block title %}평가 · {{ p.name }}{% endblock %}
+{% block content %}
+<h1>{{ p.name }} <span style="font-weight:400;color:var(--muted)">{{ p.room }} · {{ p.code }}</span></h1>
+<p class="sub">{{ p.age }}세 / {{ '남' if p.sex == 'M' else '여' }} · {{ p.diagnosis }} · 진정제 {{ '사용' if p.sedation else '미사용' }}</p>
+{% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+
+<form method="post" id="af" autocomplete="off">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<input type="hidden" name="ai_run_id" id="ai_run_id" value="{{ form.ai_run_id or '' }}">
+
+<div class="panel step">
+  <h2><span class="num">STEP 1</span>관찰 서술 및 AI 해석</h2>
+  <div class="note" style="margin-bottom:8px">⚠ 이름·주민번호·연락처 등 개인정보를 입력하지 마세요. AI 해석 시 이 서술이 외부 AI 서비스로 전송됩니다.</div>
+  <textarea name="narrative" id="narrative" maxlength="1000" placeholder="예) 이름을 부르자 눈을 떴지만 5초 정도 눈을 맞추다 다시 눈을 감음. 진정제 주입 중.">{{ form.narrative or '' }}</textarea>
+  <div class="row" style="margin-top:8px">
+    <button type="button" class="btn ghost" id="ai_btn">🤖 AI 해석</button>
+    <span id="ai_provider" style="font-size:12px;color:var(--muted)">{% if ai_provider[0] %}{{ ai_provider[0] }} · {{ ai_provider[1] }}{% else %}AI 키 미설정 — 기본 평가만 가능{% endif %}</span>
+  </div>
+  <div id="ai_box" class="hidden" style="margin-top:12px"></div>
+</div>
+
+<div class="panel step">
+  <h2><span class="num">STEP 2</span>표준 절차 관찰</h2>
+  {% set stage_titles = {'observe':'① 무자극 상태 관찰 (30초)', 'voice':'② 음성 자극 — 이름을 부르고 눈을 뜨고 보라고 지시', 'physical':'③ 신체 자극 — 어깨 흔들기, 반응 없으면 흉골 문지르기'} %}
+  {% for stage in ['observe','voice','physical'] %}
+  <div id="stage_{{ stage }}" class="{{ 'hidden' if stage != 'observe' }}" style="margin-bottom:14px">
+    <h3>{{ stage_titles[stage] }}</h3>
+    <div class="opts">
+    {% for code, label, score in procedure[stage] %}
+      <label><input type="radio" name="proc_{{ stage }}" value="{{ code }}" data-score="{{ '' if score is none else score }}" {{ 'checked' if form['proc_' ~ stage] == code }}>
+        <span>{{ label }}</span><span class="sc">{{ '' if score is none else ('RASS %+d'|format(score) if score else 'RASS 0') }}</span></label>
+    {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+  <div class="info" id="proc_result">관찰 단계를 선택하면 RASS 가 계산됩니다.</div>
+</div>
+
+<div class="panel step">
+  <h2><span class="num">STEP 3</span>간호사 최종 RASS 확정</h2>
+  <div class="row">
+    <select name="final_rass" id="final_rass" required style="min-width:280px">
+      <option value="">— 선택 —</option>
+      {% for s in range(4, -6, -1) %}<option value="{{ s }}" {{ 'selected' if form.final_rass|string == s|string }}>{{ '%+d'|format(s) if s else '0' }} · {{ RASS_LABELS[s] }}</option>{% endfor %}
+    </select>
+    <span style="font-size:13px;color:var(--muted)">표준 절차 결과로 자동 입력되며, 직접 수정할 수 있습니다. AI 점수는 자동 적용되지 않습니다.</span>
+  </div>
+  <div id="rass_def" class="sub" style="margin:8px 0 0"></div>
+  <div id="mismatch" class="note hidden" style="margin-top:8px"></div>
+</div>
+
+<div class="panel step">
+  <h2><span class="num">STEP 4</span>CAM-ICU 특징 평가</h2>
+  <div id="cam_gate" class="note hidden">최종 RASS 가 -4 또는 -5 이므로 CAM-ICU 를 평가할 수 없습니다. <b>평가 불가(UNASSESSABLE)</b>로 저장되며, 진정 수준이 변하면 재평가하세요.</div>
+  <div id="cam_fields">
+    <div class="grid g2">
+      <div>
+        <h3>F1 · 급성 정신 상태 변화 또는 변동 경과</h3>
+        <div class="opts">
+          <label><input type="radio" name="f1" value="1" {{ 'checked' if form.f1 == '1' }}><span>있음 — 기저 상태와 다르거나 24시간 내 변동(RASS·GCS·이전 섬망 평가)</span></label>
+          <label><input type="radio" name="f1" value="0" {{ 'checked' if form.f1 == '0' }}><span>없음</span></label>
+        </div>
+      </div>
+      <div>
+        <h3>F2 · 주의력 장애 (SAVEAHAART 글자 검사)</h3>
+        <p style="font-size:13px;color:var(--muted);margin:0 0 6px">“A”에서 손을 쥐도록 지시. A 에서 안 쥐거나 다른 글자에서 쥐면 오류. <b>오류 3개 이상 → 양성</b></p>
+        <div class="row"><label>오류 개수</label><input type="number" name="f2_errors" id="f2_errors" min="0" max="10" value="{{ form.f2_errors or '' }}" style="width:90px"> / 10 <span id="f2_out"></span></div>
+      </div>
+      <div>
+        <h3>F3 · 의식 수준 변화 <span class="badge b-SCORED">자동</span></h3>
+        <p style="font-size:13px;color:var(--muted);margin:0 0 6px">최종 RASS 가 0 이 아니면 양성으로 자동 계산합니다.</p>
+        <div id="f3_out" style="font-weight:700">-</div>
+      </div>
+      <div>
+        <h3>F4 · 비체계적 사고</h3>
+        <p style="font-size:13px;color:var(--muted);margin:0 0 6px">예/아니오 질문 4개 + 지시 수행 1개. <b>오류 2개 이상 → 양성</b>. RASS 0 이고 F1·F2 양성일 때 필수.</p>
+        <div class="row"><label>오류 개수</label><input type="number" name="f4_errors" id="f4_errors" min="0" max="5" value="{{ form.f4_errors or '' }}" style="width:90px"> / 5 <span id="f4_out"></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="info" id="cam_preview" style="margin-top:12px">미리보기: -</div>
+</div>
+
+<div class="panel step">
+  <h2><span class="num">STEP 5</span>평가 메모 (선택)</h2>
+  <textarea name="memo" maxlength="1000" placeholder="진정제 용량 변경, 특이 관찰 사항 등">{{ form.memo or '' }}</textarea>
+</div>
+
+<div class="panel step">
+  <h2><span class="num">STEP 6</span>평가 저장</h2>
+  <p class="sub" style="margin-bottom:10px">CAM-ICU 판정은 서버에서 <span class="mono">F1 AND F2 AND (F3 OR F4)</span> 공식으로 다시 계산되어 저장됩니다.</p>
+  <div class="row"><button class="btn">평가 저장</button><a class="btn ghost" href="{{ url_for('dashboard') }}">취소</a></div>
+</div>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const PID = {{ p.id }};
+const DEFS = {{ defs|tojson }};
+const LABELS = {{ RASS_LABELS|tojson }};
+let aiRass = null, aiNarrative = null;
+const $ = (s) => document.querySelector(s);
+const val = (n) => document.querySelector(`input[name="${n}"]:checked`)?.value;
+const sgn = (v) => (v > 0 ? "+" + v : String(v));
+
+function procRass() {
+  const o = document.querySelector('input[name="proc_observe"]:checked');
+  $("#stage_voice").classList.toggle("hidden", !o || o.value !== "not_alert");
+  if (!o) return null;
+  if (o.dataset.score !== "") { clearStage("voice"); clearStage("physical"); return +o.dataset.score; }
+  const v = document.querySelector('input[name="proc_voice"]:checked');
+  $("#stage_physical").classList.toggle("hidden", !v || v.value !== "no_response");
+  if (!v) return null;
+  if (v.dataset.score !== "") { clearStage("physical"); return +v.dataset.score; }
+  const ph = document.querySelector('input[name="proc_physical"]:checked');
+  return ph ? +ph.dataset.score : null;
+}
+function clearStage(s) {
+  document.querySelectorAll(`input[name="proc_${s}"]`).forEach((i) => (i.checked = false));
+  $(`#stage_${s}`).classList.add("hidden");
+}
+
+function refresh(fromProc) {
+  const pr = procRass();
+  $("#proc_result").textContent = pr === null ? "관찰 단계를 선택하면 RASS 가 계산됩니다."
+    : `표준 절차 결과: RASS ${sgn(pr)} · ${LABELS[pr]}`;
+  if (fromProc && pr !== null) $("#final_rass").value = String(pr);
+  const fr = $("#final_rass").value === "" ? null : +$("#final_rass").value;
+  $("#rass_def").textContent = fr === null ? "" : `정의: ${DEFS[fr]}`;
+
+  const msgs = [];
+  if (fr !== null && aiRass !== null && fr !== aiRass) msgs.push(`⚠ AI 참고 점수(${sgn(aiRass)})와 최종 RASS(${sgn(fr)})가 다릅니다. 관찰 근거를 다시 확인하세요.`);
+  if (fr !== null && pr !== null && fr !== pr) msgs.push(`ℹ 표준 절차 결과(${sgn(pr)})와 다르게 수정되었습니다.`);
+  if (aiNarrative !== null && $("#narrative").value.trim() !== aiNarrative) msgs.push("ℹ AI 해석 이후 관찰 서술이 수정되었습니다. 저장 시 AI 결과는 연결되지 않습니다 — 다시 해석하세요.");
+  $("#mismatch").innerHTML = msgs.join("<br>");
+  $("#mismatch").classList.toggle("hidden", !msgs.length);
+
+  const gate = fr !== null && fr <= -4;
+  $("#cam_gate").classList.toggle("hidden", !gate);
+  $("#cam_fields").classList.toggle("hidden", gate);
+  document.querySelectorAll("#cam_fields input").forEach((i) => (i.disabled = gate));
+
+  const f1 = val("f1"), f2e = $("#f2_errors").value, f4e = $("#f4_errors").value;
+  const f2 = f2e === "" ? null : +f2e > 2, f4 = f4e === "" ? null : +f4e > 1;
+  const f3 = fr === null ? null : fr !== 0;
+  $("#f2_out").innerHTML = f2 === null ? "" : badge(f2);
+  $("#f4_out").innerHTML = f4 === null ? "" : badge(f4);
+  $("#f3_out").innerHTML = f3 === null ? "-" : badge(f3) + ` <span style="font-size:13px;color:var(--muted)">(RASS ${sgn(fr)})</span>`;
+  let pv = "미리보기: -";
+  if (gate) pv = "미리보기: 평가 불가 (UNASSESSABLE)";
+  else if (fr !== null && f1 !== undefined && f2 !== null) {
+    const F1 = f1 === "1";
+    if (F1 && f2 && !f3 && f4 === null) pv = "미리보기: F4 평가가 필요합니다";
+    else pv = "미리보기: " + ((F1 && f2 && (f3 || f4)) ? "CAM-ICU 양성 (섬망)" : "CAM-ICU 음성");
+  }
+  $("#cam_preview").textContent = pv;
+}
+const badge = (b) => b ? '<span class="badge b-POSITIVE">양성</span>' : '<span class="badge b-NEGATIVE">음성</span>';
+
+document.querySelectorAll('input[name^="proc_"]').forEach((i) => i.addEventListener("change", () => refresh(true)));
+["#final_rass", "#f2_errors", "#f4_errors", "#narrative"].forEach((s) => $(s).addEventListener("input", () => refresh(false)));
+document.querySelectorAll('input[name="f1"]').forEach((i) => i.addEventListener("change", () => refresh(false)));
+
+const STATUS_TXT = { SCORED: "참고 점수 제안", ABSTAIN: "판단 보류", UNAVAILABLE: "사용 불가", NOT_RUN: "미실행" };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+$("#ai_btn").addEventListener("click", async () => {
+  const text = $("#narrative").value.trim();
+  const box = $("#ai_box");
+  box.classList.remove("hidden");
+  if (!text) { box.innerHTML = '<div class="note">관찰 서술을 먼저 입력하세요.</div>'; return; }
+  $("#ai_btn").disabled = true;
+  box.innerHTML = '<div class="info">AI 가 RASS 정의와 비교하는 중…</div>';
+  try {
+    const r = await postJSON("/api/ai-rass", { patient_id: PID, narrative: text });
+    $("#ai_run_id").value = r.run_id;
+    aiNarrative = text;
+    aiRass = r.status === "SCORED" ? r.rass : null;
+    let html = `<div class="panel" style="margin:0;background:#fafcfe"><div class="row"><span class="badge b-${r.status}">${STATUS_TXT[r.status]}</span>`;
+    if (r.status === "SCORED") html += `<b style="font-size:18px">AI 참고 RASS ${sgn(r.rass)}</b> <span>${esc(r.label)}</span>`;
+    html += `</div>`;
+    if (r.criterion) html += `<p style="margin:8px 0 4px"><b>해당 기준</b> · ${esc(r.criterion)}</p>`;
+    (r.quotes || []).forEach((q) => (html += `<div class="quote">“${esc(q)}”</div>`));
+    if (r.reason) html += `<p style="margin:6px 0 0;font-size:13px;color:var(--muted)">${esc(r.reason)}</p>`;
+    html += `<p style="margin:6px 0 0;font-size:12px;color:var(--muted)">AI 결과는 참고용이며 최종 RASS 에 자동 적용되지 않습니다.</p></div>`;
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = `<div class="flash error">${esc(e.message)}</div>`;
+  } finally {
+    $("#ai_btn").disabled = false;
+    refresh(false);
+  }
+});
+refresh(false);
+</script>
+{% endblock %}

@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% from "_macros.html" import cam, countdown %}
+{% block title %}{{ p.name }}{% endblock %}
+{% block head %}<script src="{{ chart_js_url() }}"></script>{% endblock %}
+{% block content %}
+<div class="row">
+  <div><h1>{{ p.name }} <span style="font-weight:400;color:var(--muted)">{{ p.code }}</span></h1>
+  <p class="sub">{{ p.ward|ward }} · {{ p.room }} · 담당 {{ nurse.name if nurse else '미배정' }}
+  {% if p.source == 'mimic_demo' %} · <span class="badge b-SCORED">MIMIC-IV Demo 실제 기록</span>{% endif %}</p></div>
+  <span class="spacer"></span>
+  {% if me.role == 'nurse' and p.status == '입원' and p.source != 'mimic_demo' %}<a class="btn" href="{{ url_for('assess', pid=p.id) }}">새 평가</a>{% endif %}
+  {% if me.role == 'admin' and p.source != 'mimic_demo' %}<a class="btn ghost" href="{{ url_for('admin_patient_form', pid=p.id) }}">정보 수정</a>{% endif %}
+</div>
+{% if p.source == 'mimic_demo' %}
+<div class="info" style="margin-bottom:16px">이 환자는 공개 데이터셋 <b>MIMIC-IV Clinical Database Demo v2.2</b>(ODbL)의 실제 ICU 기록입니다. RASS·CAM-ICU 값과 평가 간격은 원자료 그대로이며, 날짜만 시연용으로 최근 시점에 재배치했습니다. 이름은 원자료에 없어 식별번호로 표시합니다.</div>
+{% endif %}
+<div class="grid g2">
+  <div class="panel">
+    <h2>환자 정보</h2>
+    <dl class="kv">
+      <dt>나이 / 성별</dt><dd>{{ p.age }}세 / {{ '남' if p.sex == 'M' else '여' }}</dd>
+      <dt>진단명</dt><dd>{{ p.diagnosis or '-' }}</dd>
+      <dt>입원일</dt><dd>{{ p.admitted_on or '-' }}</dd>
+      <dt>진정제</dt><dd>{{ '사용' if p.sedation else '미사용' }}</dd>
+      <dt>상태</dt><dd>{{ p.status }}</dd>
+      <dt>재평가</dt><dd>{% if p.status == '입원' %}{{ countdown(reassess) }}{% else %}-{% endif %}</dd>
+    </dl>
+  </div>
+  <div class="panel">
+    <h2>RASS 변화 추이 <span style="font-size:12px;color:var(--muted);font-weight:400">최근 {{ chart.rass|length }}건 · 점 색상 = CAM-ICU 결과</span></h2>
+    {% if chart.rass %}<canvas id="rassChart"></canvas>{% else %}<p class="sub">평가 기록이 없습니다.</p>{% endif %}
+  </div>
+</div>
+<div class="panel">
+  <h2>평가 기록 ({{ hist|length }}건, 최신순)</h2>
+  <table>
+    <thead><tr><th>평가 일시</th><th>평가 간호사</th><th>RASS</th><th>CAM-ICU</th><th>AI</th><th>메모</th><th></th></tr></thead>
+    <tbody>
+    {% for a in hist %}
+      <tr><td>{{ a.assessed_at|kst }}</td><td>{{ a.nurse_name or '-' }}</td><td>{{ a.final_rass|signed }}</td><td>{{ cam(a.cam_result) }}</td>
+        <td><span class="badge b-{{ a.ai_status }}">{{ a.ai_status }}{% if a.ai_status == 'SCORED' %} {{ a.ai_rass|signed }}{% endif %}</span></td>
+        <td style="max-width:280px">{{ a.memo or '' }}</td><td><a href="{{ url_for('assessment_result', aid=a.id) }}">상세</a></td></tr>
+    {% else %}<tr><td colspan="7" style="color:var(--muted)">기록 없음</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+{% block scripts %}
+{% if chart.rass %}
+<script>
+const C = {{ chart|tojson }};
+const color = { POSITIVE: "#c94040", NEGATIVE: "#2f6fb0", UNASSESSABLE: "#7a5cc0" };
+if (!window.Chart) { document.getElementById("rassChart").outerHTML = '<p class="note">차트 라이브러리(Chart.js)를 불러오지 못했습니다. 인터넷 연결을 확인하세요.</p>'; } else new Chart(document.getElementById("rassChart"), {
+  type: "line",
+  data: { labels: C.labels, datasets: [{ label: "RASS", data: C.rass, borderColor: "#3f9a63", borderWidth: 2, tension: 0.2,
+    pointRadius: 5, pointBackgroundColor: C.cam.map((c) => color[c]), pointBorderColor: C.cam.map((c) => color[c]) }] },
+  options: { plugins: { legend: { display: false }, tooltip: { callbacks: { afterLabel: (ctx) => "CAM-ICU: " + C.cam[ctx.dataIndex] } } },
+    scales: { y: { min: -5, max: 4, ticks: { stepSize: 1 } } } },
+});
+</script>
+{% endif %}
+{% endblock %}

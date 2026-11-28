@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}{{ '환자 수정' if pid else '환자 등록' }}{% endblock %}
+{% block content %}
+<h1>{{ '환자 정보 수정' if pid else '환자 등록' }}</h1>
+<p class="sub">{% if pid and p.code %}{{ p.code }}{% else %}환자 코드는 자동으로 부여됩니다.{% endif %}</p>
+<form method="post" class="panel" style="max-width:720px">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="grid g2">
+    <div><label class="f">이름 *</label><input name="name" value="{{ p.name if p else '' }}" required style="width:100%"></div>
+    <div><label class="f">병실 *</label><input name="room" value="{{ p.room if p else '' }}" required style="width:100%" placeholder="예) A101-1"></div>
+    <div><label class="f">나이</label><input name="age" type="number" min="0" max="120" value="{{ p.age if p and p.age is not none else '' }}" style="width:100%"></div>
+    <div><label class="f">성별 *</label><select name="sex" style="width:100%"><option value="M" {{ 'selected' if p and p.sex == 'M' }}>남</option><option value="F" {{ 'selected' if p and p.sex == 'F' }}>여</option></select></div>
+    <div><label class="f">병동 *</label><select name="ward" style="width:100%">{% for k, v in WARDS.items() %}<option value="{{ k }}" {{ 'selected' if p and p.ward == k }}>{{ v }}</option>{% endfor %}</select></div>
+    <div><label class="f">상태</label><select name="status" style="width:100%">{% for s in statuses %}<option {{ 'selected' if p and p.status == s }}>{{ s }}</option>{% endfor %}</select></div>
+    <div><label class="f">진단명</label><input name="diagnosis" value="{{ p.diagnosis if p and p.diagnosis else '' }}" style="width:100%"></div>
+    <div><label class="f">입원일</label><input name="admitted_on" type="date" value="{{ p.admitted_on if p and p.admitted_on else '' }}" style="width:100%"></div>
+    <div><label class="f">담당 간호사</label><select name="nurse_id" style="width:100%"><option value="">미배정</option>{% for n in nurses %}<option value="{{ n.id }}" {{ 'selected' if p and p.nurse_id|string == n.id|string }}>{{ n.name }} ({{ n.username }}, {{ n.ward|ward }})</option>{% endfor %}</select></div>
+    <div><label class="f">진정제</label><label><input type="checkbox" name="sedation" value="1" {{ 'checked' if p and p.sedation and p.sedation|string != '0' }}> 사용 중</label></div>
+  </div>
+  <div class="row" style="margin-top:18px"><button class="btn">저장</button><a class="btn ghost" href="{{ url_for('admin_home') }}">취소</a></div>
+</form>
+{% endblock %}

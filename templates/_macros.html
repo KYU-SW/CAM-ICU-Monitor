@@ -1,0 +1,14 @@
+{% macro cam(result) -%}
+{%- if result -%}<span class="badge b-{{ result }}">{{ {'POSITIVE':'양성','NEGATIVE':'음성','UNASSESSABLE':'평가 불가'}[result] }}</span>
+{%- else -%}<span class="badge b-NONE">미평가</span>{%- endif -%}
+{%- endmacro %}
+
+{% macro countdown(rs) -%}
+{%- if rs.code in ('ok','soon','overdue') -%}<span class="cd" data-due="{{ rs.due }}">…</span>
+{%- elif rs.code == 'never' -%}<span class="cd never">첫 평가 필요</span>
+{%- else -%}<span class="cd">상태 변화 시</span>{%- endif -%}
+{%- endmacro %}
+
+{% macro sortbar(sorts, sort, endpoint) -%}
+<div class="tabs">{% for k, v in sorts.items() %}<a href="{{ url_for(endpoint, sort=k) }}" class="{{ 'on' if k == sort }}">{{ v[0] }}</a>{% endfor %}</div>
+{%- endmacro %}

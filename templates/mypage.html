@@ -1,82 +1,32 @@
-{% extends 'base.html' %}
+{% extends "base.html" %}
+{% from "_macros.html" import cam, countdown, sortbar %}
 {% block title %}마이페이지{% endblock %}
 {% block content %}
 <h1>마이페이지</h1>
-
-<section class="profile card">
-  <div class="avatar">{{ current_user.name[0] }}</div>
-  <div>
-    <h2>{{ current_user.name }}</h2>
-    <p>{{ current_user.employee_no }} · {{ current_user.ward_name }}</p>
-    <span class="badge neutral">간호사</span>
-  </div>
-</section>
-
-<div class="stats">
-  <div><b>{{ stats.total or 0 }}</b><span>전체 평가</span></div>
-  <div><b>{{ stats.positive or 0 }}</b><span>양성</span></div>
-  <div><b>{{ stats.negative or 0 }}</b><span>음성</span></div>
-  <div><b>{{ stats.unassessable or 0 }}</b><span>평가 불가</span></div>
+<p class="sub">{{ me.name }} · 사번 {{ me.employee_no }} · {{ me.ward|ward }} · 최근 로그인 {{ me.last_login_at|kst }}</p>
+<div class="grid g4" style="margin-bottom:18px">
+  <div class="kpi"><div class="v">{{ stats.total }}</div><div class="l">전체 평가 건수</div></div>
+  <div class="kpi"><div class="v" style="color:var(--pos)">{{ stats.pos }}</div><div class="l">CAM-ICU 양성</div></div>
+  <div class="kpi"><div class="v" style="color:var(--neg)">{{ stats.neg }}</div><div class="l">CAM-ICU 음성</div></div>
+  <div class="kpi"><div class="v" style="color:var(--una)">{{ stats.una }}</div><div class="l">평가 불가</div></div>
 </div>
-
-<!-- 환자 목록 + 정렬 -->
-<section class="card">
-  <div class="sort-bar">
-    <span class="sort-label">내 환자 목록 ({{ patients|length }}명)</span>
-    <div class="sort-btns">
-      {% for key, (label, _) in sort_options.items() %}
-      <a class="sort-btn{% if sort == key %} active{% endif %}"
-         href="{{ url_for('mypage', sort=key) }}">{{ label }}</a>
-      {% endfor %}
-    </div>
-  </div>
-
-  {% if patients %}
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>병실</th><th>이름</th><th>나이·성별</th><th>최근 평가</th><th>결과</th><th>상태</th><th></th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for p in patients %}
-        <tr class="{% if p.status == '퇴원' %}row-discharged{% elif p.status == '외출' %}row-out{% endif %}">
-          <td class="room">{{ p.room_number }}</td>
-          <td><a href="{{ url_for('patient_detail', patient_id=p.id) }}">{{ p.name }}</a></td>
-          <td>{{ p.age }}세 · {{ p.sex }}</td>
-          <td>{% if p.last_at %}{{ p.last_at[:16] }}{% else %}<span class="muted">미평가</span>{% endif %}</td>
-          <td>
-            {% if p.last_res %}
-            <span class="badge {{ p.last_res|lower }}">{{ p.last_res }}</span>
-            {% else %}
-            <span class="badge neutral">—</span>
-            {% endif %}
-          </td>
-          <td>
-            <form method="post" action="{{ url_for('update_patient_status', patient_id=p.id) }}" class="status-form">
-              <select name="status" onchange="this.form.submit()" class="status-sel
-                {%- if p.status == '입원중' %} status-in
-                {%- elif p.status == '외출' %} status-out
-                {%- else %} status-discharged{%- endif %}">
-                <option{% if p.status == '입원중' %} selected{% endif %}>입원중</option>
-                <option{% if p.status == '외출' %} selected{% endif %}>외출</option>
-                <option{% if p.status == '퇴원' %} selected{% endif %}>퇴원</option>
-              </select>
-            </form>
-          </td>
-          <td>
-            {% if p.status != '퇴원' %}
-            <a class="button btn-sm" href="{{ url_for('assessment', patient_id=p.id) }}">평가</a>
-            {% endif %}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% else %}
-  <p class="empty">담당 환자가 없습니다.</p>
-  {% endif %}
-</section>
+<div class="panel">
+  <div class="row" style="margin-bottom:10px"><h2 style="margin:0">담당 환자</h2><span class="spacer"></span>{{ sortbar(sorts, sort, 'mypage') }}</div>
+  <table id="mp">
+    <thead><tr><th>병실</th><th>환자</th><th>상태</th><th>최근 CAM-ICU</th><th>RASS</th><th>최근 평가</th><th>재평가</th><th></th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr class="{{ 'dim' if r.status != '입원' }}">
+        <td>{{ r.room }}</td>
+        <td><a href="{{ url_for('patient_detail', pid=r.id) }}">{{ r.name }}</a>{% if r.source == 'mimic_demo' %} <span class="badge b-SCORED">MIMIC</span>{% endif %}</td>
+        <td>{% if r.source == 'mimic_demo' %}{{ r.status }}{% else %}<select data-status-pid="{{ r.id }}" data-prev="{{ r.status }}">{% for s in statuses %}<option {{ 'selected' if s == r.status }}>{{ s }}</option>{% endfor %}</select> <span class="saved" style="font-size:12px;color:var(--neg)"></span>{% endif %}</td>
+        <td>{{ cam(r.cam_result) }}</td><td>{{ r.final_rass|signed }}</td><td>{{ r.assessed_at|kst('%m-%d %H:%M') }}</td>
+        <td>{% if r.status == '입원' %}{{ countdown(r.reassess) }}{% else %}-{% endif %}</td>
+        <td><a class="btn sm assess-btn {{ 'hidden' if r.status != '입원' or r.source == 'mimic_demo' }}" href="{{ url_for('assess', pid=r.id) }}">평가</a></td>
+      </tr>
+    {% else %}<tr><td colspan="8" style="color:var(--muted)">담당 환자가 없습니다.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <p class="sub" style="font-size:12px;margin:10px 0 0">상태를 바꾸면 즉시 저장되고 감사 로그에 기록됩니다. 퇴원·전동 환자는 회색으로 표시되며 평가 버튼이 숨겨집니다.</p>
+</div>
 {% endblock %}
