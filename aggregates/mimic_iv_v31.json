@@ -1,0 +1,91 @@
+{
+  "source": "MIMIC-IV v3.1 (PhysioNet credentialed) — 집계값만, 환자 단위 기록 없음",
+  "collected": "2026-11-29",
+  "how": {
+    "icu": "Google BigQuery (physionet-data.mimiciv_3_1_icu) — mimic_tools/bigquery_icu_assessments.sql",
+    "hosp": "로컬 집계 — mimic_tools/extract_mimic_params.py, extract_dx_groups.py"
+  },
+  "scale": {
+    "icu_patients": 65366,
+    "icu_stays": 94458,
+    "rass_measurements": 1656001,
+    "stays_with_rass": 83575,
+    "cam_assessments": 506510,
+    "stays_with_cam": 72084
+  },
+  "rass": {
+    "-5": 90411,
+    "-4": 95658,
+    "-3": 108251,
+    "-2": 124113,
+    "-1": 279320,
+    "0": 787684,
+    "1": 121062,
+    "2": 33011,
+    "3": 14043,
+    "4": 2448
+  },
+  "cam": {
+    "POSITIVE": 117941,
+    "NEGATIVE": 358881,
+    "UNASSESSABLE": 29688,
+    "stays_ever_positive": 22574
+  },
+  "sedation_stays": {
+    "any": 38495,
+    "Propofol": 28540,
+    "Midazolam": 11978,
+    "Dexmedetomidine": 8213,
+    "Lorazepam": 10559,
+    "Ketamine": 622
+  },
+  "patients_adult_icu": {
+    "admissions": 85248,
+    "patients": 64954,
+    "age_mean": 64.5,
+    "age_median": 66.0,
+    "age_sd": 17.2,
+    "male_pct": 56.7,
+    "icu_los_median_days": 1.97,
+    "sedative_rx_pct": 62.0
+  },
+  "primary_dx": {
+    "n": 85222,
+    "groups": {
+      "패혈증": 9059,
+      "관상동맥질환·심근경색": 8880,
+      "심부전": 3164,
+      "판막질환": 3821,
+      "부정맥": 1803,
+      "뇌졸중·두개내출혈": 5028,
+      "호흡부전": 2003,
+      "폐렴": 2084,
+      "외상": 6485,
+      "위장관 출혈": 1804,
+      "급성 신손상": 883,
+      "종양": 5549,
+      "기타": 34659
+    }
+  },
+  "items_used": {
+    "RASS": [
+      "228096 Richmond-RAS Scale"
+    ],
+    "CAM-ICU": [
+      "F1 228300/228337/229326 MS Change",
+      "F2 228301/228336/229325 Inattention",
+      "F3 228302/228334 (RASS) LOC / Altered LOC",
+      "F4 228303/228335/229324 Disorganized thinking"
+    ]
+  },
+  "f3_validation": {
+    "cam_timepoints": 526889,
+    "paired_with_rass_2h": 505006,
+    "stays": 72195,
+    "positive": 114092,
+    "negative": 357780,
+    "unassessable": 33134,
+    "compared": 501621,
+    "agree": 499647
+  }
+}
