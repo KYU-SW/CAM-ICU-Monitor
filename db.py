@@ -14,11 +14,11 @@ import logic
 
 WARDS = {"ICU-A": "중환자실 A", "ICU-B": "중환자실 B"}
 PATIENT_STATUSES = ["입원", "퇴원", "전동"]
-# 주진단 질환군 분포 — MIMIC-IV v2.2 hosp, ICU 성인 입원 67,764건 (seq_num=1, ICD 코드 기준)
+# 주진단 질환군 분포 — MIMIC-IV v3.1 hosp, ICU 성인 입원 85,222건 (seq_num=1, ICD 코드 기준)
 DIAGNOSES = [
-    ("패혈증", 10.0), ("관상동맥질환·심근경색", 10.4), ("심부전", 3.6), ("판막질환", 4.7),
-    ("부정맥", 2.2), ("뇌졸중·두개내출혈", 5.8), ("호흡부전", 2.4), ("폐렴", 2.6),
-    ("외상", 8.0), ("위장관 출혈", 2.2), ("급성 신손상", 1.1), ("종양", 6.6), ("기타", 40.3),
+    ("패혈증", 10.6), ("관상동맥질환·심근경색", 10.4), ("심부전", 3.7), ("판막질환", 4.5),
+    ("부정맥", 2.1), ("뇌졸중·두개내출혈", 5.9), ("호흡부전", 2.4), ("폐렴", 2.4),
+    ("외상", 7.6), ("위장관 출혈", 2.1), ("급성 신손상", 1.0), ("종양", 6.5), ("기타", 40.7),
 ]
 
 SCHEMA = """
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS assessments (
 );
 CREATE INDEX IF NOT EXISTS ix_assess_patient ON assessments(patient_id, assessed_at);
 CREATE INDEX IF NOT EXISTS ix_assess_time ON assessments(assessed_at);
+CREATE INDEX IF NOT EXISTS ix_assess_result ON assessments(cam_result, patient_id);
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -144,9 +145,12 @@ def init_db(path: str | None = None, reset: bool = False, seed: bool = True,
     if not has_users:
         _create_accounts(conn)
         if seed:
-            n_patients = n_patients or int(os.environ.get("CAM_ICU_SEED_PATIENTS", 10000))
-            n_assessments = n_assessments or int(os.environ.get("CAM_ICU_SEED_ASSESSMENTS", 10000))
-            seed_synthetic(conn, n_patients, n_assessments, rng_seed)
+            # 기본값: 시연용 가상 환자 10명(간호사마다 5명, 모두 입원 중) + 입원 기간의 평가 기록(MIMIC-IV v3.1 분포)
+            # 끄려면 CAM_ICU_SEED_PATIENTS=0
+            n_patients = int(os.environ.get("CAM_ICU_SEED_PATIENTS", 10)) if n_patients is None else n_patients
+            n_assessments = int(os.environ.get("CAM_ICU_SEED_ASSESSMENTS", 1000)) if n_assessments is None else n_assessments
+            if n_patients > 0:
+                seed_synthetic(conn, n_patients, n_assessments, rng_seed)
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (logic.APP_VERSION,))
         conn.commit()
     elif os.environ.get("CAM_ICU_ADMIN_PASSWORD"):
@@ -154,8 +158,8 @@ def init_db(path: str | None = None, reset: bool = False, seed: bool = True,
         conn.execute("UPDATE users SET password_hash=? WHERE username='admin'",
                      (generate_password_hash(os.environ["CAM_ICU_ADMIN_PASSWORD"], method="pbkdf2:sha256"),))
         conn.commit()
-    if os.environ.get("CAM_ICU_LOAD_DEMO", "1") != "0":
-        import_mimic_demo(conn)
+    if os.environ.get("CAM_ICU_MIMIC_DIR"):
+        import_mimic(conn, os.environ["CAM_ICU_MIMIC_DIR"])
     conn.close()
 
 
@@ -165,61 +169,79 @@ def _migrate(conn):
     if "source" not in cols:
         conn.execute("ALTER TABLE patients ADD COLUMN source TEXT NOT NULL DEFAULT 'synthetic'")
         conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_patients_source ON patients(source)")
+    conn.commit()
 
 
-SOURCES = {"synthetic": "가상", "mimic_demo": "MIMIC Demo"}
-DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mimic_demo")
+SOURCES = {"synthetic": "가상", "mimic": "MIMIC-IV"}
+MIMIC_LABEL = os.environ.get("CAM_ICU_MIMIC_LABEL", "MIMIC-IV v3.1")
 
 
-def import_mimic_demo(conn, demo_dir: str | None = None) -> int:
-    """MIMIC-IV Demo v2.2 실제 기록을 퇴원 환자로 가져온다 (이미 있으면 건너뜀).
+def import_mimic(conn, mimic_dir: str) -> int:
+    """MIMIC-IV 실제 ICU 기록을 퇴원 환자로 가져온다 (이미 있으면 건너뜀).
+
+    mimic_dir 안에 mimic_tools/build_full_import.py 가 만든
+    mimic_patients.csv / mimic_assessments.csv 가 있어야 한다.
+
+    ⚠️ Full MIMIC-IV 는 PhysioNet 사용 계약상 승인받은 본인 PC 에서만 다룬다.
+       이 폴더·DB 를 공개 서버, GitHub, 다른 사람, 외부 AI 서비스로 내보내지 말 것.
 
     날짜는 환자별 마지막 ICU 퇴실을 '현재 - end_days_ago 일'에 두고, 환자 내부 시간 간격은 원자료 그대로 유지한다.
+    환자 수가 많으므로 담당 간호사는 배정하지 않는다(관리자 화면·통계에서 조회).
     """
     import csv
-    demo_dir = demo_dir or DEMO_DIR
-    pfile, afile = os.path.join(demo_dir, "demo_patients.csv"), os.path.join(demo_dir, "demo_assessments.csv")
+    pfile, afile = os.path.join(mimic_dir, "mimic_patients.csv"), os.path.join(mimic_dir, "mimic_assessments.csv")
     if not (os.path.exists(pfile) and os.path.exists(afile)):
         return 0
-    if conn.execute("SELECT 1 FROM patients WHERE source='mimic_demo' LIMIT 1").fetchone():
+    if conn.execute("SELECT 1 FROM patients WHERE source='mimic' LIMIT 1").fetchone():
         return 0
     if not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
         return 0
-    nurses = {r["ward"]: r["id"] for r in conn.execute("SELECT id, ward FROM users WHERE role='nurse' ORDER BY id")}
     now = logic.utcnow()
-    with open(pfile, encoding="utf-8") as f:
-        pats = list(csv.DictReader(f))
-    with open(afile, encoding="utf-8") as f:
-        assess = list(csv.DictReader(f))
+    created = logic.to_iso(now)
     last_out, ids = {}, {}
-    for p in pats:
-        sid = p["subject_id"]
-        end = now - timedelta(days=float(p["end_days_ago"]))
-        last_out[sid] = end
-        admit = end + timedelta(hours=float(p["first_in_rel_hours"]))
-        cur = conn.execute(
-            "INSERT INTO patients(code,name,room,age,sex,ward,status,diagnosis,admitted_on,sedation,nurse_id,created_at,source)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'mimic_demo')",
-            (f"M{sid}", f"MIMIC {sid}", "DEMO", int(p["age"]), p["sex"], p["ward"], "퇴원", p["diagnosis"],
-             admit.astimezone(logic.KST).strftime("%Y-%m-%d"), int(p["sedation"]),
-             nurses.get(p["ward"]), logic.to_iso(now)))
-        ids[sid] = cur.lastrowid
+    with open(pfile, encoding="utf-8") as f:
+        for p in csv.DictReader(f):
+            sid = p["subject_id"]
+            end = now - timedelta(days=float(p["end_days_ago"]))
+            last_out[sid] = end
+            # ICU 퇴실 시각이 비어 있는 체류(원자료 결측)가 있으면 상대 시간이 빈 값 → 입원일은 퇴실일로 둔다
+            rel_in = p.get("first_in_rel_hours") or ""
+            admit = end + timedelta(hours=float(rel_in)) if rel_in.strip() else end
+            cur = conn.execute(
+                "INSERT INTO patients(code,name,room,age,sex,ward,status,diagnosis,admitted_on,sedation,nurse_id,created_at,source)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?, 'mimic')",
+                (f"M{sid}", f"MIMIC {sid}", "MIMIC", int(p["age"]), p["sex"], p["ward"], "퇴원", p["diagnosis"],
+                 admit.astimezone(logic.KST).strftime("%Y-%m-%d"), int(p["sedation"]), created))
+            ids[sid] = cur.lastrowid
     to_int = lambda v: None if v in ("", None) else int(float(v))  # noqa: E731
-    rows = []
-    for a in assess:
-        sid = a["subject_id"]
-        if sid not in ids:
-            continue
-        at = last_out[sid] + timedelta(hours=float(a["rel_hours"]))
-        rows.append((ids[sid], None, "MIMIC 기록", logic.to_iso(at), int(a["final_rass"]),
-                     to_int(a["f1"]), to_int(a["f2"]), to_int(a["f3"]), to_int(a["f4"]), a["cam_result"],
-                     f"MIMIC-IV Demo v2.2 실제 기록 (ICU stay {a['stay_id']}) · 날짜는 시연용으로 재배치"))
-    conn.executemany(
-        "INSERT INTO assessments(patient_id,nurse_id,nurse_name,assessed_at,final_rass,f1,f2,f3,f4,cam_result,memo,"
-        "ai_status,is_synthetic) VALUES (?,?,?,?,?,?,?,?,?,?,?,'NOT_RUN',0)", rows)
-    audit(conn, None, "MIMIC_DEMO_IMPORT", None, {"patients": len(ids), "assessments": len(rows)})
+    n = 0
+    with open(afile, encoding="utf-8") as f:
+        batch = []
+        for a in csv.DictReader(f):
+            sid = a["subject_id"]
+            if sid not in ids or not (a.get("rel_hours") or "").strip() or not (a.get("final_rass") or "").strip():
+                continue  # 시각 기준(퇴실 시각)이 결측인 기록은 제외
+            at = last_out[sid] + timedelta(hours=float(a["rel_hours"]))
+            batch.append((ids[sid], None, "MIMIC 기록", logic.to_iso(at), int(a["final_rass"]),
+                          to_int(a["f1"]), to_int(a["f2"]), to_int(a["f3"]), to_int(a["f4"]), a["cam_result"],
+                          f"{MIMIC_LABEL} 실제 기록 (ICU stay {a['stay_id']}) · 날짜는 시연용으로 재배치"))
+            if len(batch) >= 50_000:
+                _insert_mimic_assessments(conn, batch)
+                n += len(batch)
+                batch = []
+        _insert_mimic_assessments(conn, batch)
+        n += len(batch)
+    audit(conn, None, "MIMIC_IMPORT", None, {"source": MIMIC_LABEL, "patients": len(ids), "assessments": n})
     conn.commit()
     return len(ids)
+
+
+def _insert_mimic_assessments(conn, rows):
+    if rows:
+        conn.executemany(
+            "INSERT INTO assessments(patient_id,nurse_id,nurse_name,assessed_at,final_rass,f1,f2,f3,f4,cam_result,memo,"
+            "ai_status,is_synthetic) VALUES (?,?,?,?,?,?,?,?,?,?,?,'NOT_RUN',0)", rows)
 
 
 def _create_accounts(conn):
@@ -267,15 +289,15 @@ def _proc_for_rass(r):
     return "not_alert", "no_response", "movement" if r == -4 else "no_response"
 
 
-# ── 평가 분포 기준 (MIMIC-IV Demo v2.2 icu, 환자 100명) ──
-# RASS -4/-5 측정 비율 8.8% → 평가 불가 8.8%
-# 평가 가능 91.2% × Demo CAM-ICU 양성률 32.1% → 양성 29.3%, 나머지 음성 61.9%
-P_UNASSESSABLE = 0.088
-P_POSITIVE = 0.293
-# 결과별 RASS 조건부 가중치: 전체 RASS 분포가 Demo 실측(중앙값 0)과 일치하도록 역산
+# ── 평가 분포 기준 (MIMIC-IV v3.1 icu, ICU 체류 94,458건 · BigQuery 집계) ──
+# RASS 측정 1,656,001건 중 -4/-5 비율 11.2% → 평가 불가 11.2%
+# CAM-ICU 평가 506,510건, 평가 가능분 중 양성률 24.7% → 양성 88.8% × 24.7% = 22.0%, 나머지 음성 66.8%
+P_UNASSESSABLE = 0.112
+P_POSITIVE = 0.220
+# 결과별 RASS 조건부 가중치: 전체 RASS 분포가 v3.1 실측(-3 6.5%, -2 7.5%, -1 16.9%, 0 47.6%, +1 7.3% …)과 일치하도록 역산
 RASS_SCORES = [-3, -2, -1, 0, 1, 2, 3, 4]
-RASS_W_POSITIVE = [14, 16, 26, 16, 20, 4, 3, 1]          # 양성: RASS ≠ 0 (F3) 비중이 큼
-RASS_W_NEGATIVE = [310, 411, 1318, 3821, 294, 33, 22, 1]  # 음성: Demo 분포 − 양성 기여분
+RASS_W_POSITIVE = [14, 16, 26, 16, 20, 4, 3, 0.3]           # 양성: RASS ≠ 0 (F3) 비중이 큼
+RASS_W_NEGATIVE = [344, 396, 1112, 4403, 289, 111, 18, 8]   # 음성: v3.1 분포 − 양성 기여분
 
 
 def _synthetic_assessment(rng):
@@ -335,13 +357,13 @@ def seed_synthetic(conn, n_patients=10000, n_assessments=10000, rng_seed=42,
                 admit = dc - stay
             status = rng.choices(["퇴원", "전동"], [85, 15])[0]
             room = f"{ward[-1]}{101 + rng.randint(0, 9)}-{rng.randint(1, 4)}"
-        age = max(18, min(91, int(round(rng.gauss(64.4, 17.3)))))  # MIMIC-IV hosp: 평균 64.4, SD 17.3 (91세 상한)
-        sex = "M" if rng.random() < 0.563 else "F"  # MIMIC-IV hosp: 남성 56.3%
+        age = max(18, min(91, int(round(rng.gauss(64.5, 17.2)))))  # MIMIC-IV v3.1 hosp: 평균 64.5, SD 17.2 (91세 상한)
+        sex = "M" if rng.random() < 0.567 else "F"  # MIMIC-IV v3.1 hosp: 남성 56.7%
         nurse_id = nurses[ward]["id"] if (active or recent_dc) else None
         patients.append((f"P{i + 1:06d}", _name(rng), room, age, sex, ward, status,
                          rng.choices(diag_names, diag_w)[0],
                          admit.astimezone(logic.KST).strftime("%Y-%m-%d"),
-                         1 if rng.random() < 0.612 else 0, nurse_id, created))  # MIMIC-IV hosp: 진정제 처방 61.2%
+                         1 if rng.random() < 0.620 else 0, nurse_id, created))  # MIMIC-IV v3.1 hosp: 진정제 처방 62.0%
         meta.append((active or recent_dc, admit, dc or now))
     conn.executemany(
         "INSERT INTO patients(code,name,room,age,sex,ward,status,diagnosis,admitted_on,sedation,nurse_id,created_at)"

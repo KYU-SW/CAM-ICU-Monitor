@@ -170,7 +170,7 @@ def _register(app: Flask):
     @app.context_processor
     def inject():
         return {"me": current_user(), "csrf_token": csrf_token, "WARDS": WARDS, "chart_js_url": chart_js_url,
-                "RASS_LABELS": logic.RASS_LABELS, "APP_VERSION": logic.APP_VERSION, "SOURCES": db.SOURCES,
+                "RASS_LABELS": logic.RASS_LABELS, "APP_VERSION": logic.APP_VERSION, "SOURCES": db.SOURCES, "MIMIC_LABEL": db.MIMIC_LABEL,
                 "ai_provider": ai.configured_provider()}
 
     app.jinja_env.filters["kst"] = logic.kst
@@ -288,8 +288,8 @@ def _register(app: Flask):
     @login_required("nurse")
     def assess(pid):
         p = load_patient(pid)
-        if p["source"] == "mimic_demo":
-            flash("MIMIC-IV Demo 실제 기록 환자는 조회만 가능합니다.", "error")
+        if p["source"] == "mimic":
+            flash("MIMIC-IV 실제 기록 환자는 조회만 가능합니다.", "error")
             return redirect(url_for("patient_detail", pid=pid))
         if p["status"] != "입원":
             flash("입원 중인 환자만 평가할 수 있습니다.", "error")
@@ -437,8 +437,8 @@ def _register(app: Flask):
     @login_required()
     def api_patient_status(pid):
         p = load_patient(pid)
-        if p["source"] == "mimic_demo":
-            return jsonify(error="MIMIC-IV Demo 실제 기록 환자는 상태를 변경할 수 없습니다."), 400
+        if p["source"] == "mimic":
+            return jsonify(error="MIMIC-IV 실제 기록 환자는 상태를 변경할 수 없습니다."), 400
         status = (request.get_json(silent=True) or {}).get("status")
         if status not in db.PATIENT_STATUSES:
             return jsonify(error="잘못된 상태 값입니다."), 400
@@ -449,6 +449,41 @@ def _register(app: Flask):
         return jsonify(ok=True, status=status)
 
     # ---- 통계 ----
+    @app.get("/mimic")
+    @login_required()
+    def mimic_overview():
+        """MIMIC-IV v3.1 전체 분포 — 집계값만(환자 단위 기록 없음). 공개 사이트·팀원 PC 에서도 표시 가능."""
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aggregates", "mimic_iv_v31.json")
+        with open(path, encoding="utf-8") as f:
+            agg = json.load(f)
+        cam = agg["cam"]
+        assessable = cam["POSITIVE"] + cam["NEGATIVE"]
+        n_cam = assessable + cam["UNASSESSABLE"]
+        rass_total = sum(agg["rass"].values())
+        groups = sorted(agg["primary_dx"]["groups"].items(), key=lambda kv: (kv[0] == "기타", -kv[1]))
+        stays = agg["scale"]["icu_stays"]
+        view = {
+            "pos_rate": _rate(cam["POSITIVE"], assessable),
+            "pos_rate_all": _rate(cam["POSITIVE"], n_cam),
+            "stay_pos_rate": _rate(cam["stays_ever_positive"], agg["scale"]["stays_with_cam"]),
+            "unassessable_pct": _rate(cam["UNASSESSABLE"], n_cam),
+            "rass_pct": {k: _rate(v, rass_total) for k, v in agg["rass"].items()},
+            "dx": [(g, n, _rate(n, agg["primary_dx"]["n"])) for g, n in groups],
+            "sed": [(k, n, _rate(n, stays)) for k, n in agg["sedation_stays"].items() if k != "any"],
+            "sed_any": _rate(agg["sedation_stays"]["any"], stays),
+        }
+        fv = agg.get("f3_validation")
+        if fv:
+            view["f3_agree"] = round(100 * fv["agree"] / fv["compared"], 1) if fv["compared"] else None
+        charts = {
+            "cam": [cam["POSITIVE"], cam["NEGATIVE"], cam["UNASSESSABLE"]],
+            "rass_labels": [f"{s:+d}" if s else "0" for s in range(-5, 5)],
+            "rass": [agg["rass"][str(s)] for s in range(-5, 5)],
+            "dx_labels": [g for g, _, _ in view["dx"]],
+            "dx": [n for _, n, _ in view["dx"]],
+        }
+        return render_template("mimic_overview.html", agg=agg, view=view, charts=charts)
+
     @app.get("/stats")
     @login_required()
     def stats():
@@ -465,39 +500,43 @@ def _register(app: Flask):
         ph = ",".join("?" * len(wards))
         sw, sa = (" AND p.source=?", [src]) if src else ("", [])
         total_pat = conn.execute(f"SELECT COUNT(*) FROM patients p WHERE p.ward IN ({ph}){sw}", wards + sa).fetchone()[0]
-        rows = conn.execute(
-            f"""SELECT a.final_rass, a.cam_result, a.assessed_at, p.ward FROM assessments a
-                JOIN patients p ON p.id=a.patient_id WHERE p.ward IN ({ph}){sw}""", wards + sa).fetchall()
-        cam = Counter(r["cam_result"] for r in rows)
+        # 집계는 SQL 에서 (MIMIC Full 수십만 건에서도 1초 안팎)
+        base = f"FROM assessments a JOIN patients p ON p.id=a.patient_id WHERE p.ward IN ({ph}){sw}"
+        args = wards + sa
+        cam, ward_cam, rass_dist = Counter(), {w: Counter() for w in wards}, Counter()
+        for w, res, rass, n in conn.execute(
+                f"SELECT p.ward, a.cam_result, a.final_rass, COUNT(*) {base} GROUP BY 1, 2, 3", args).fetchall():
+            cam[res] += n
+            ward_cam[w][res] += n
+            rass_dist[rass] += n
+        n_assess = sum(cam.values())
         assessable = cam["POSITIVE"] + cam["NEGATIVE"]
         now = logic.utcnow()
         week_ago = logic.to_iso(now - timedelta(days=7))
-        last7 = sum(1 for r in rows if r["assessed_at"] >= week_ago)
-        rass_dist = Counter(r["final_rass"] for r in rows)
+        last7 = conn.execute(f"SELECT COUNT(*) {base} AND a.assessed_at >= ?", args + [week_ago]).fetchone()[0]
 
         # 최근 12주 (KST 기준, 이번 주 포함)
         today = now.astimezone(logic.KST).date()
         week0 = today - timedelta(days=today.weekday()) - timedelta(weeks=11)
         weeks = [week0 + timedelta(weeks=i) for i in range(12)]
         wk_pos, wk_all = Counter(), Counter()
-        for r in rows:
-            d = logic.from_iso(r["assessed_at"]).astimezone(logic.KST).date()
-            if d >= week0:
-                idx = (d - week0).days // 7
-                if r["cam_result"] != "UNASSESSABLE":
-                    wk_all[idx] += 1
-                if r["cam_result"] == "POSITIVE":
-                    wk_pos[idx] += 1
+        kst_day = "date(a.assessed_at, '+9 hours')"
+        for idx, n_all, n_pos in conn.execute(
+                f"""SELECT CAST((julianday({kst_day}) - julianday(?)) / 7 AS INTEGER) AS idx,
+                           SUM(a.cam_result != 'UNASSESSABLE'), SUM(a.cam_result = 'POSITIVE')
+                    {base} AND {kst_day} >= ? GROUP BY idx""",
+                [week0.isoformat()] + args + [week0.isoformat()]).fetchall():
+            if 0 <= idx < 12:
+                wk_all[idx], wk_pos[idx] = n_all or 0, n_pos or 0
         trend = {"labels": [w.strftime("%m/%d") for w in weeks],
                  "pos": [wk_pos[i] for i in range(12)],
                  "rate": [round(100 * wk_pos[i] / wk_all[i], 1) if wk_all[i] else None for i in range(12)]}
 
         ward_rows = []
         for w in wards:
-            wr = [r for r in rows if r["ward"] == w]
-            c = Counter(r["cam_result"] for r in wr)
+            c = ward_cam[w]
             npat = conn.execute(f"SELECT COUNT(*), SUM(status='입원') FROM patients p WHERE ward=?{sw}", [w] + sa).fetchone()
-            ward_rows.append({"ward": w, "patients": npat[0], "admitted": npat[1] or 0, "assess": len(wr),
+            ward_rows.append({"ward": w, "patients": npat[0], "admitted": npat[1] or 0, "assess": sum(c.values()),
                               "pos": c["POSITIVE"], "neg": c["NEGATIVE"], "una": c["UNASSESSABLE"],
                               "rate": _rate(c["POSITIVE"], c["POSITIVE"] + c["NEGATIVE"])})
         top = conn.execute(
@@ -519,9 +558,9 @@ def _register(app: Flask):
             "ward_patients": [w["patients"] for w in ward_rows],
             "ward_assess": [w["assess"] for w in ward_rows],
         }
-        summary = {"patients": total_pat, "assess": len(rows),
+        summary = {"patients": total_pat, "assess": n_assess,
                    "pos_rate": _rate(cam["POSITIVE"], assessable),
-                   "pos_rate_all": _rate(cam["POSITIVE"], len(rows)), "last7": last7}
+                   "pos_rate_all": _rate(cam["POSITIVE"], n_assess), "last7": last7}
         return render_template("stats.html", summary=summary, ward_rows=ward_rows, top=top_rows,
                                charts=charts, ward=ward, src=src, scope_all=me["role"] == "admin" and ward not in WARDS)
 
@@ -627,8 +666,8 @@ def _register(app: Flask):
         p = conn.execute("SELECT * FROM patients WHERE id=?", (pid,)).fetchone() if pid else None
         if pid and not p:
             abort(404)
-        if p and p["source"] == "mimic_demo":
-            flash("MIMIC-IV Demo 실제 기록 환자는 수정할 수 없습니다 (원자료 보존).", "error")
+        if p and p["source"] == "mimic":
+            flash("MIMIC-IV 실제 기록 환자는 수정할 수 없습니다 (원자료 보존).", "error")
             return redirect(url_for("patient_detail", pid=pid))
         nurses = conn.execute("SELECT id,name,username,ward FROM users WHERE role='nurse' ORDER BY ward,name").fetchall()
         if request.method == "POST":

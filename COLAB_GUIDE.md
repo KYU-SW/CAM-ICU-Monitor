@@ -10,7 +10,7 @@
    | `AI_PROVIDER`, `AI_MODEL` | 공급자·모델 지정 (선택) |
    | `CAM_ICU_ADMIN_PASSWORD` | 관리자 비밀번호 교체 — **공개 링크 시연 시 필수** |
    | `CAM_ICU_NURSE_PASSWORD` | 새 DB 생성 시 간호사 계정 비밀번호 (선택) |
-3. 셀 ①~⑤를 순서대로 실행. ②에서 `ICU_CAM_v3.zip` 업로드 창이 뜹니다.
+3. 셀 ①~⑤를 순서대로 실행. ②에서 `ICU_CAM_YNS.zip` 업로드 창이 뜹니다.
 4. ⑤ 출력의 `https://….trycloudflare.com` 링크로 접속
 
 ## Drive 보존 방식 (이전 버전과 다름)
