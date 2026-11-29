@@ -9,6 +9,8 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setenv("CAM_ICU_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setenv("CAM_ICU_SEED_PATIENTS", "300")
     monkeypatch.setenv("CAM_ICU_SEED_ASSESSMENTS", "1500")
+    import os
+    monkeypatch.setenv("CAM_ICU_MIMIC_DIR", os.path.join(os.path.dirname(__file__), "fixtures", "mimic_sample"))
     for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AI_PROVIDER"):
         monkeypatch.delenv(k, raising=False)
     import app as appmod
@@ -176,40 +178,74 @@ def test_admin_crud(app):
     assert "테스트환자" in a.get("/admin?q=테스트환자").get_data(as_text=True)
 
 
-def demo_patient(app, ward_nurse="nurse01"):
+def mimic_patient(app):
     import db
     with app.app_context():
         return db.get_db().execute(
-            "SELECT p.id FROM patients p JOIN users u ON u.id=p.nurse_id WHERE p.source='mimic_demo' AND u.username=? "
-            "AND EXISTS (SELECT 1 FROM assessments a WHERE a.patient_id=p.id) LIMIT 1", (ward_nurse,)).fetchone()[0]
+            "SELECT p.id FROM patients p WHERE p.source='mimic' "
+            "AND EXISTS (SELECT 1 FROM assessments a WHERE a.patient_id=p.id) LIMIT 1").fetchone()[0]
 
 
-def test_mimic_demo_imported(app):
+def test_mimic_imported(app):
     import db
     with app.app_context():
         c = db.get_db()
-        assert c.execute("SELECT COUNT(*) FROM patients WHERE source='mimic_demo'").fetchone()[0] == 100
+        assert c.execute("SELECT COUNT(*) FROM patients WHERE source='mimic'").fetchone()[0] == 100
         assert c.execute("SELECT COUNT(*) FROM assessments a JOIN patients p ON p.id=a.patient_id "
-                         "WHERE p.source='mimic_demo'").fetchone()[0] > 1000
+                         "WHERE p.source='mimic'").fetchone()[0] > 1000
+        # 대량 데이터 대비: MIMIC 환자는 담당 간호사를 배정하지 않음
+        assert c.execute("SELECT COUNT(*) FROM patients WHERE source='mimic' AND nurse_id IS NOT NULL").fetchone()[0] == 0
         # RASS -4/-5 는 항상 평가 불가 (앱 규칙과 일치)
         assert c.execute("SELECT COUNT(*) FROM assessments a JOIN patients p ON p.id=a.patient_id "
-                         "WHERE p.source='mimic_demo' AND a.final_rass<=-4 AND a.cam_result!='UNASSESSABLE'").fetchone()[0] == 0
+                         "WHERE p.source='mimic' AND a.final_rass<=-4 AND a.cam_result!='UNASSESSABLE'").fetchone()[0] == 0
     db.init_db()  # 재실행해도 중복 없음
     with app.app_context():
-        assert db.get_db().execute("SELECT COUNT(*) FROM patients WHERE source='mimic_demo'").fetchone()[0] == 100
+        assert db.get_db().execute("SELECT COUNT(*) FROM patients WHERE source='mimic'").fetchone()[0] == 100
 
 
-def test_mimic_demo_readonly_and_visible(app):
-    c = app.test_client()
-    login(c, "nurse01", "1234")
-    pid = demo_patient(app)
-    html = c.get(f"/patients/{pid}").get_data(as_text=True)
-    assert "MIMIC-IV Demo" in html and "새 평가" not in html
-    assert c.get(f"/patients/{pid}/assess").status_code == 302
-    t = csrf(c, "/mypage")
-    assert c.post(f"/api/patients/{pid}/status", json={"status": "입원"}, headers={"X-CSRF-Token": t}).status_code == 400
+def test_mimic_readonly_and_visible(app):
+    import db
+    pid = mimic_patient(app)
     a = app.test_client()
     login(a, "admin", "admin1234")
+    html = a.get(f"/patients/{pid}").get_data(as_text=True)
+    assert "MIMIC-IV v3.1 실제 기록" in html and "정보 수정" not in html
     assert a.get(f"/admin/patients/{pid}/edit").status_code == 302
-    assert "MIMIC-IV Demo v2.2 실제 기록" in a.get("/stats?src=mimic_demo").get_data(as_text=True)
-    assert a.get("/admin?src=mimic_demo").status_code == 200
+    assert "MIMIC-IV v3.1 실제 기록" in a.get("/stats?src=mimic").get_data(as_text=True)
+    assert a.get("/admin?src=mimic").status_code == 200
+    # 담당으로 지정돼도 평가·상태 변경 불가
+    with app.app_context():
+        c = db.get_db()
+        nid = c.execute("SELECT id FROM users WHERE username='nurse01'").fetchone()[0]
+        c.execute("UPDATE patients SET nurse_id=? WHERE id=?", (nid, pid))
+        c.commit()
+    n = app.test_client()
+    login(n, "nurse01", "1234")
+    assert "새 평가" not in n.get(f"/patients/{pid}").get_data(as_text=True)
+    assert n.get(f"/patients/{pid}/assess").status_code == 302
+    t = csrf(n, "/mypage")
+    assert n.post(f"/api/patients/{pid}/status", json={"status": "입원"}, headers={"X-CSRF-Token": t}).status_code == 400
+
+
+def test_default_db_has_ten_demo_patients(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAM_ICU_DB_PATH", str(tmp_path / "empty.db"))
+    for k in ("CAM_ICU_SEED_PATIENTS", "CAM_ICU_SEED_ASSESSMENTS", "CAM_ICU_MIMIC_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    import db
+    db.init_db()
+    c = db.connect()
+    # 간호사마다 입원 중인 가상 환자 5명
+    assert c.execute("SELECT COUNT(*) FROM patients WHERE source='synthetic' AND status='입원'").fetchone()[0] == 10
+    assert [r[0] for r in c.execute(
+        "SELECT COUNT(*) FROM patients p JOIN users u ON u.id=p.nurse_id GROUP BY u.username ORDER BY u.username")] == [5, 5]
+    assert c.execute("SELECT COUNT(*) FROM assessments").fetchone()[0] > 0
+    assert c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 3
+
+
+def test_mimic_overview_aggregates_visible_to_all(app):
+    for u, pw in (("nurse01", "1234"), ("admin", "admin1234")):
+        c = app.test_client()
+        login(c, u, pw)
+        html = c.get("/mimic").get_data(as_text=True)
+        assert "MIMIC-IV v3.1 전체 분포" in html and "65,366" in html and "506,510" in html
+        assert "24.7%" in html and "31.3%" in html and "99.6%" in html
