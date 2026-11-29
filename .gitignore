@@ -1,3 +1,4 @@
+
 # Database
 *.db
 *.sqlite
@@ -11,7 +12,18 @@ Full/
 full/
 hosp/
 icu/
+MIMIC*/
+bq_export/
+app_import/
+bq-results-*.csv
 mimic_demo/*.csv
+mimic_patients.csv
+mimic_assessments.csv
+mimic_summary.json
+mimic_params.json
+mimic_dx_groups.json
+mimic_icu_params.json
+tests/fixtures/mimic_sample/*.csv
 *.csv.gz
 *.parquet
 
