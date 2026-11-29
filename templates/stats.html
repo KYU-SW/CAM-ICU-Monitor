@@ -4,7 +4,7 @@
 {% block content %}
 <div class="row">
   <div><h1>통계</h1>
-  <p class="sub">{% if src == 'mimic_demo' %}<span class="badge b-SCORED">MIMIC-IV Demo v2.2 실제 기록</span> {% elif src == 'synthetic' %}<span class="badge b-NONE">MIMIC 기준 가상 데이터</span> {% endif %}{% if me.role == 'admin' %}{{ '전체 병동' if scope_all else (ward|ward) }}{% else %}소속 병동({{ me.ward|ward }})만 조회됩니다{% endif %}</p></div>
+  <p class="sub">{% if src == 'mimic' %}<span class="badge b-SCORED">{{ MIMIC_LABEL }} 실제 기록</span> {% elif src == 'synthetic' %}<span class="badge b-NONE">가상 데이터</span> {% endif %}{% if me.role == 'admin' %}{{ '전체 병동' if scope_all else (ward|ward) }}{% else %}소속 병동({{ me.ward|ward }})만 조회됩니다{% endif %}</p></div>
   <span class="spacer"></span>
   <div>
   {% if me.role == 'admin' %}

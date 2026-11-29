@@ -18,11 +18,11 @@
     {% for r in rows %}
       <tr class="{{ 'dim' if r.status != '입원' }}">
         <td>{{ r.room }}</td>
-        <td><a href="{{ url_for('patient_detail', pid=r.id) }}">{{ r.name }}</a>{% if r.source == 'mimic_demo' %} <span class="badge b-SCORED">MIMIC</span>{% endif %}</td>
-        <td>{% if r.source == 'mimic_demo' %}{{ r.status }}{% else %}<select data-status-pid="{{ r.id }}" data-prev="{{ r.status }}">{% for s in statuses %}<option {{ 'selected' if s == r.status }}>{{ s }}</option>{% endfor %}</select> <span class="saved" style="font-size:12px;color:var(--neg)"></span>{% endif %}</td>
+        <td><a href="{{ url_for('patient_detail', pid=r.id) }}">{{ r.name }}</a>{% if r.source == 'mimic' %} <span class="badge b-SCORED">MIMIC</span>{% endif %}</td>
+        <td>{% if r.source == 'mimic' %}{{ r.status }}{% else %}<select data-status-pid="{{ r.id }}" data-prev="{{ r.status }}">{% for s in statuses %}<option {{ 'selected' if s == r.status }}>{{ s }}</option>{% endfor %}</select> <span class="saved" style="font-size:12px;color:var(--neg)"></span>{% endif %}</td>
         <td>{{ cam(r.cam_result) }}</td><td>{{ r.final_rass|signed }}</td><td>{{ r.assessed_at|kst('%m-%d %H:%M') }}</td>
         <td>{% if r.status == '입원' %}{{ countdown(r.reassess) }}{% else %}-{% endif %}</td>
-        <td><a class="btn sm assess-btn {{ 'hidden' if r.status != '입원' or r.source == 'mimic_demo' }}" href="{{ url_for('assess', pid=r.id) }}">평가</a></td>
+        <td><a class="btn sm assess-btn {{ 'hidden' if r.status != '입원' or r.source == 'mimic' }}" href="{{ url_for('assess', pid=r.id) }}">평가</a></td>
       </tr>
     {% else %}<tr><td colspan="8" style="color:var(--muted)">담당 환자가 없습니다.</td></tr>{% endfor %}
     </tbody>

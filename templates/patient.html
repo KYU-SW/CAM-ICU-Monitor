@@ -6,13 +6,13 @@
 <div class="row">
   <div><h1>{{ p.name }} <span style="font-weight:400;color:var(--muted)">{{ p.code }}</span></h1>
   <p class="sub">{{ p.ward|ward }} · {{ p.room }} · 담당 {{ nurse.name if nurse else '미배정' }}
-  {% if p.source == 'mimic_demo' %} · <span class="badge b-SCORED">MIMIC-IV Demo 실제 기록</span>{% endif %}</p></div>
+  {% if p.source == 'mimic' %} · <span class="badge b-SCORED">{{ MIMIC_LABEL }} 실제 기록</span>{% endif %}</p></div>
   <span class="spacer"></span>
-  {% if me.role == 'nurse' and p.status == '입원' and p.source != 'mimic_demo' %}<a class="btn" href="{{ url_for('assess', pid=p.id) }}">새 평가</a>{% endif %}
-  {% if me.role == 'admin' and p.source != 'mimic_demo' %}<a class="btn ghost" href="{{ url_for('admin_patient_form', pid=p.id) }}">정보 수정</a>{% endif %}
+  {% if me.role == 'nurse' and p.status == '입원' and p.source != 'mimic' %}<a class="btn" href="{{ url_for('assess', pid=p.id) }}">새 평가</a>{% endif %}
+  {% if me.role == 'admin' and p.source != 'mimic' %}<a class="btn ghost" href="{{ url_for('admin_patient_form', pid=p.id) }}">정보 수정</a>{% endif %}
 </div>
-{% if p.source == 'mimic_demo' %}
-<div class="info" style="margin-bottom:16px">이 환자는 공개 데이터셋 <b>MIMIC-IV Clinical Database Demo v2.2</b>(ODbL)의 실제 ICU 기록입니다. RASS·CAM-ICU 값과 평가 간격은 원자료 그대로이며, 날짜만 시연용으로 최근 시점에 재배치했습니다. 이름은 원자료에 없어 식별번호로 표시합니다.</div>
+{% if p.source == 'mimic' %}
+<div class="info" style="margin-bottom:16px">이 환자는 <b>{{ MIMIC_LABEL }}</b>(PhysioNet 자격 증명 데이터)의 실제 ICU 기록입니다. RASS·CAM-ICU 값과 평가 간격은 원자료 그대로이며, 날짜만 시연용으로 최근 시점에 재배치했습니다. 이름은 원자료에 없어 식별번호로 표시합니다. <b>사용 계약상 승인받은 사용자의 PC에서만 조회할 수 있으며 외부로 공유할 수 없습니다.</b></div>
 {% endif %}
 <div class="grid g2">
   <div class="panel">

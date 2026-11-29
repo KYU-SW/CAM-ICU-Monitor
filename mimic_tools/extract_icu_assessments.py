@@ -1,6 +1,6 @@
 """MIMIC-IV icu 모듈에서 RASS · CAM-ICU · ICU 진정제 분포 추출.
 
-지금은 MIMIC-IV Demo(100명)로 실행하고, Full icu 모듈이 생기면 경로만 바꿔 다시 실행한다.
+로컬에 icu 모듈(chartevents 포함)이 있을 때 쓰는 파이썬 버전. 보통은 BigQuery 용 bigquery_icu_assessments.sql 을 쓴다.
 
 사용법:
     pip install pandas

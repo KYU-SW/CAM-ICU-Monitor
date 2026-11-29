@@ -18,10 +18,12 @@
       <a href="{{ url_for('dashboard') }}" class="{{ 'on' if ep in ('dashboard','assess','patient_detail','assessment_result') }}">담당 환자</a>
       <a href="{{ url_for('handoff') }}" class="{{ 'on' if ep == 'handoff' }}">근무 인계</a>
       <a href="{{ url_for('stats') }}" class="{{ 'on' if ep == 'stats' }}">통계</a>
+      <a href="{{ url_for('mimic_overview') }}" class="{{ 'on' if ep == 'mimic_overview' }}">MIMIC-IV 분포</a>
       <a href="{{ url_for('mypage') }}" class="{{ 'on' if ep == 'mypage' }}">마이페이지</a>
     {% else %}
       <a href="{{ url_for('admin_home') }}" class="{{ 'on' if ep in ('admin_home','admin_patient_form','patient_detail') }}">관리자</a>
       <a href="{{ url_for('stats') }}" class="{{ 'on' if ep == 'stats' }}">통계</a>
+      <a href="{{ url_for('mimic_overview') }}" class="{{ 'on' if ep == 'mimic_overview' }}">MIMIC-IV 분포</a>
       <a href="{{ url_for('admin_audit') }}" class="{{ 'on' if ep == 'admin_audit' }}">감사 로그</a>
     {% endif %}
   </nav>

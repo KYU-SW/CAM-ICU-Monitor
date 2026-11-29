@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}MIMIC-IV 분포{% endblock %}
+{% block head %}<script src="{{ chart_js_url() }}"></script>{% endblock %}
+{% block content %}
+<div class="row">
+  <div><h1>MIMIC-IV v3.1 전체 분포</h1>
+  <p class="sub"><span class="badge b-SCORED">MIMIC-IV v3.1 · 집계값</span> 중환자실 입실 환자 전체 기준 · 집계일 {{ agg.collected }}</p></div>
+</div>
+<div class="info" style="margin-bottom:16px">
+  PhysioNet 자격 증명 데이터인 <b>MIMIC-IV v3.1</b>을 승인받은 연구자가 집계한 <b>숫자만</b> 표시합니다. 환자 단위 기록은 포함하지 않으므로 공개 사이트와 팀원 PC에서도 볼 수 있습니다.
+  실제 환자 기록은 사용 계약상 승인자 PC의 로컬 실행에서만 조회합니다.
+</div>
+<div class="grid g4" style="margin-bottom:18px">
+  <div class="kpi"><div class="v">{{ '{:,}'.format(agg.scale.icu_patients) }}</div><div class="l">ICU 환자 수 (체류 {{ '{:,}'.format(agg.scale.icu_stays) }}건)</div></div>
+  <div class="kpi"><div class="v">{{ '{:,}'.format(agg.scale.cam_assessments) }}</div><div class="l">CAM-ICU 평가 건수</div></div>
+  <div class="kpi"><div class="v" style="color:var(--pos)">{{ view.pos_rate }}%</div><div class="l">CAM-ICU 양성률 <span title="평가 불가 제외: 양성 / (양성+음성)">ⓘ</span> · 전체 대비 {{ view.pos_rate_all }}%</div></div>
+  <div class="kpi"><div class="v">{{ view.stay_pos_rate }}%</div><div class="l">ICU 체류 단위 섬망 발생률 <span title="CAM-ICU 평가가 있는 체류 중 한 번이라도 양성">ⓘ</span></div></div>
+</div>
+<div class="grid g2">
+  <div class="panel"><h2>CAM-ICU 결과 분포</h2><canvas id="c1"></canvas>
+    <p class="sub" style="font-size:12px;margin:8px 0 0">양성 {{ '{:,}'.format(agg.cam.POSITIVE) }} · 음성 {{ '{:,}'.format(agg.cam.NEGATIVE) }} · 평가 불가 {{ '{:,}'.format(agg.cam.UNASSESSABLE) }}</p></div>
+  <div class="panel"><h2>RASS 점수 분포 <span style="font-size:13px;color:var(--muted)">측정 {{ '{:,}'.format(agg.scale.rass_measurements) }}건</span></h2><canvas id="c2"></canvas></div>
+  <div class="panel"><h2>주진단 질환군 <span style="font-size:13px;color:var(--muted)">ICU 성인 입원 {{ '{:,}'.format(agg.primary_dx.n) }}건</span></h2><canvas id="c3"></canvas></div>
+  <div class="panel"><h2>환자 특성</h2>
+    <table>
+      <tbody>
+        <tr><th>ICU 성인 입원 / 환자</th><td>{{ '{:,}'.format(agg.patients_adult_icu.admissions) }}건 / {{ '{:,}'.format(agg.patients_adult_icu.patients) }}명</td></tr>
+        <tr><th>나이</th><td>평균 {{ agg.patients_adult_icu.age_mean }}세 (중앙 {{ agg.patients_adult_icu.age_median }}, SD {{ agg.patients_adult_icu.age_sd }})</td></tr>
+        <tr><th>남성</th><td>{{ agg.patients_adult_icu.male_pct }}%</td></tr>
+        <tr><th>ICU 재원 기간</th><td>중앙 {{ agg.patients_adult_icu.icu_los_median_days }}일</td></tr>
+        <tr><th>진정제 투여 (ICU 체류 기준)</th><td>{{ view.sed_any }}% — {% for k, n, r in view.sed %}{{ k }} {{ r }}%{{ ', ' if not loop.last }}{% endfor %}</td></tr>
+        <tr><th>평가 불가 (CAM-ICU)</th><td>{{ view.unassessable_pct }}%</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<div class="panel">
+  <h2>주진단 질환군 상세</h2>
+  <table>
+    <thead><tr><th>질환군</th><th>입원 건수</th><th>비율</th></tr></thead>
+    <tbody>{% for g, n, r in view.dx %}<tr><td>{{ g }}</td><td>{{ '{:,}'.format(n) }}</td><td>{{ r }}%</td></tr>{% endfor %}</tbody>
+  </table>
+</div>
+<div class="panel">
+  <h2>집계 방법</h2>
+  <ul style="margin:0;padding-left:18px;line-height:1.8">
+    <li>ICU 모듈: {{ agg.how.icu }}</li>
+    <li>hosp 모듈: {{ agg.how.hosp }}</li>
+    <li>사용 항목: RASS {{ agg.items_used.RASS|join(', ') }} · CAM-ICU {{ agg.items_used['CAM-ICU']|join(' · ') }}</li>
+    <li>CAM-ICU 판정: 같은 시각에 차팅된 F1~F4로 판정 (양성 = F1 그리고 F2 그리고 (F3 또는 F4))</li>
+    {% if agg.f3_validation %}<li><b>F3 자동 판정 검증:</b> CAM-ICU 평가 {{ '{:,}'.format(agg.f3_validation.paired_with_rass_2h) }}건(±2시간 RASS 짝지음)을 앱 방식(F3 = RASS ≠ 0)과 간호사 차팅 LOC 방식으로 각각 판정 → {{ '{:,}'.format(agg.f3_validation.compared) }}건 중 {{ '{:,}'.format(agg.f3_validation.agree) }}건 일치 (<b>{{ view.f3_agree }}%</b>)</li>{% endif %}
+    <li>참고: 체류 단위 발생률 {{ view.stay_pos_rate }}%는 메타분석(Krewulak 2018) 통합 유병률 31%와 비슷한 수준입니다.</li>
+  </ul>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const D = {{ charts|tojson }};
+if (!window.Chart) { document.querySelectorAll("canvas").forEach((c) => c.outerHTML = '<p class="note">차트 라이브러리(Chart.js)를 불러오지 못했습니다. 인터넷 연결을 확인하세요.</p>'); } else {
+new Chart(c1, { type: "doughnut", data: { labels: ["양성", "음성", "평가 불가"], datasets: [{ data: D.cam, backgroundColor: ["#c94040", "#2f6fb0", "#7a5cc0"] }] }, options: { plugins: { legend: { position: "right" } } } });
+new Chart(c2, { type: "bar", data: { labels: D.rass_labels, datasets: [{ label: "측정 건수", data: D.rass, backgroundColor: "#6cbf8a" }] }, options: { plugins: { legend: { display: false } } } });
+new Chart(c3, { type: "bar", data: { labels: D.dx_labels, datasets: [{ label: "입원 건수", data: D.dx, backgroundColor: "#8fb8de" }] }, options: { indexAxis: "y", plugins: { legend: { display: false } } } });
+}
+</script>
+{% endblock %}

@@ -6,7 +6,7 @@
 {%- endmacro %}
 {% block content %}
 <div class="row">
-  <div><h1>평가 결과</h1><p class="sub">{{ p.name }} · {{ p.room }} · {{ p.code }}{% if p.source == 'mimic_demo' %} · <span class="badge b-SCORED">MIMIC-IV Demo 실제 기록</span>{% endif %}</p></div>
+  <div><h1>평가 결과</h1><p class="sub">{{ p.name }} · {{ p.room }} · {{ p.code }}{% if p.source == 'mimic' %} · <span class="badge b-SCORED">{{ MIMIC_LABEL }} 실제 기록</span>{% endif %}</p></div>
   <span class="spacer"></span>
   <a class="btn ghost" href="{{ url_for('patient_detail', pid=p.id) }}">환자 상세</a>
   {% if me.role == 'nurse' %}<a class="btn" href="{{ url_for('dashboard') }}">대시보드</a>{% endif %}
